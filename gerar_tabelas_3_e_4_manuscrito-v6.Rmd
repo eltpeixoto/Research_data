@@ -1,0 +1,1186 @@
+---
+title: "Cinética de Desidratação em Forrageiras (*Urochloa* spp.)"
+subtitle: "Geração Automatizada das Tabelas 3 e 4 do Manuscrito (Métricas e Parâmetros Estimados)"
+author: "Eduardo Peixoto et al."
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+  word_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+```
+
+# 1. Introdução e Pacotes
+
+```{r pacotes}
+suppressPackageStartupMessages({
+  library(readxl)
+  library(tidyverse)
+  library(minpack.lm)
+  library(nlme)
+  library(broom)
+  library(openxlsx)
+})
+```
+
+# 2. Carregamento e Preparação dos Dados
+
+```{r dados}
+caminho_curto <- utils::shortPathName("G:/Meu Drive/UFGD/Orientações/Mestrado/Letícia/Estatistica/Campo.xlsx")
+print(caminho_curto) # Veja como fica sem acentos
+dados <- readxl::read_excel(caminho_curto, sheet = "MS_campo")
+
+dados <- dados %>%
+  mutate(
+    CULTIVAR  = as.factor(CULTIVAR),
+    PROCESS   = as.factor(PROCESS),
+    REPETICAO = as.factor(REPETICAO),
+    ID_SACO   = as.factor(paste(CULTIVAR, PROCESS, REPETICAO, sep = "_"))
+  ) %>%
+  arrange(ID_SACO, TEMPO)
+
+resumo_repeticoes <- dados %>%
+  group_by(ID_SACO, CULTIVAR, PROCESS, REPETICAO) %>%
+  summarise(
+    n_tempos    = n(),
+    Tempo_Max_h = max(TEMPO, na.rm = TRUE),
+    Perda_Min_g = min(PERDA_ACUMULADA, na.rm = TRUE),
+    Y_max_obs_g = max(PERDA_ACUMULADA, na.rm = TRUE),
+    .groups     = "drop"
+  )
+```
+
+# 3. Ajuste dos 11 Modelos Não Lineares por Repetição (`Y_max` Específico)
+
+```{r funcao_ajuste}
+ajustar_modelos_cinetica <- function(df, margem_assintota = 1.00) {
+  
+  # Limite biologico especifico da repeticao (maximo observado naquela repeticao)
+  Y_max_obs <- max(df$PERDA_ACUMULADA, na.rm = TRUE)
+  Y_limite  <- min(Y_max_obs * margem_assintota, 950.0)
+  T_max     <- max(df$TEMPO, na.rm = TRUE)
+  
+  control_options <- nls.lm.control(maxiter = 1000, ftol = 1e-10, ptol = 1e-10)
+  modelos <- list()
+  
+  # 1. Dois Termos (Two Terms - reparametrizado para garantir a + b = A_total <= Y_limite)
+  tryCatch({
+    start_dois_termos <- list(A_total = Y_max_obs, p = 0.65, k0 = 0.12, k1 = 0.015)
+    modelos[["Dois_Termos"]] <- nlsLM(
+      PERDA_ACUMULADA ~ (A_total * p) * (1 - exp(-k0 * TEMPO)) + (A_total * (1 - p)) * (1 - exp(-k1 * TEMPO)),
+      data = df,
+      start = start_dois_termos,
+      lower = c(A_total = Y_max_obs * 0.5, p = 0.05, k0 = 1e-6, k1 = 1e-6),
+      upper = c(A_total = Y_limite, p = 0.95, k0 = 2.0, k1 = 1.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Dois_Termos"]] <- NULL })
+  
+  # 2. Exponencial de Dois Termos (Two-Term Exponential)
+  tryCatch({
+    start_exp_dois <- list(A = Y_max_obs, f = 0.7, k = 0.05)
+    modelos[["Exp_Dois_Termos"]] <- nlsLM(
+      PERDA_ACUMULADA ~ A * (1 - (f * exp(-k * TEMPO) + (1 - f) * exp(-k * f * TEMPO))),
+      data = df,
+      start = start_exp_dois,
+      lower = c(A = Y_max_obs * 0.5, f = 0.01, k = 1e-6),
+      upper = c(A = Y_limite, f = 0.99, k = 2.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Exp_Dois_Termos"]] <- NULL })
+  
+  # 3. Gompertz
+  tryCatch({
+    start_gompertz <- list(a = Y_max_obs, b = 2.0, k = 0.05)
+    modelos[["Gompertz"]] <- nlsLM(
+      PERDA_ACUMULADA ~ a * exp(-b * exp(-k * TEMPO)),
+      data = df,
+      start = start_gompertz,
+      lower = c(a = Y_max_obs * 0.5, b = 0.01, k = 1e-6),
+      upper = c(a = Y_limite, b = 15.0, k = 2.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Gompertz"]] <- NULL })
+  
+  # 4. Henderson e Pabis
+  tryCatch({
+    start_henderson <- list(a = Y_max_obs, k = 0.08)
+    modelos[["Henderson_Pabis"]] <- nlsLM(
+      PERDA_ACUMULADA ~ a * (1 - exp(-k * TEMPO)),
+      data = df,
+      start = start_henderson,
+      lower = c(a = Y_max_obs * 0.5, k = 1e-6),
+      upper = c(a = Y_limite, k = 2.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Henderson_Pabis"]] <- NULL })
+  
+  # 5. Logistico Simples (Logistic)
+  tryCatch({
+    start_logistico <- list(a = Y_max_obs, b = 3.0, k = 0.1)
+    modelos[["Logistico"]] <- nlsLM(
+      PERDA_ACUMULADA ~ a / (1 + exp(b - k * TEMPO)),
+      data = df,
+      start = start_logistico,
+      lower = c(a = Y_max_obs * 0.5, b = -10.0, k = 1e-6),
+      upper = c(a = Y_limite, b = 15.0, k = 2.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Logistico"]] <- NULL })
+  
+  # 6. Logistico Bicompartimental (Two-Compartment Logistic: MS1 + MS2 = A_total <= Y_limite)
+  tryCatch({
+    start_bicompartimental <- list(
+      A_total = Y_max_obs,
+      p       = 0.6,
+      k1      = 0.1,
+      k2      = 0.02,
+      L       = max(1, T_max / 6)
+    )
+    modelos[["Logistico_Bicompartimental"]] <- nlsLM(
+      PERDA_ACUMULADA ~ (A_total * p) / (1 + exp(2 - 4 * k1 * (TEMPO - L))) + 
+                        (A_total * (1 - p)) / (1 + exp(2 - 4 * k2 * (TEMPO - L))),
+      data = df,
+      start = start_bicompartimental,
+      lower = c(A_total = Y_max_obs * 0.5, p = 0.05, k1 = 1e-6, k2 = 1e-6, L = 0),
+      upper = c(A_total = Y_limite, p = 0.95, k1 = 2.0, k2 = 1.0, L = T_max * 0.5),
+      control = control_options
+    )
+  }, error = function(e) {
+    tryCatch({
+      start_bicompartimental_alt <- list(A_total = Y_max_obs * 0.95, p = 0.7, k1 = 0.05, k2 = 0.01, L = 5)
+      modelos[["Logistico_Bicompartimental"]] <- nlsLM(
+        PERDA_ACUMULADA ~ (A_total * p) / (1 + exp(2 - 4 * k1 * (TEMPO - L))) + 
+                          (A_total * (1 - p)) / (1 + exp(2 - 4 * k2 * (TEMPO - L))),
+        data = df,
+        start = start_bicompartimental_alt,
+        lower = c(A_total = Y_max_obs * 0.5, p = 0.05, k1 = 1e-6, k2 = 1e-6, L = 0),
+        upper = c(A_total = Y_limite, p = 0.95, k1 = 2.0, k2 = 1.0, L = T_max * 0.5),
+        control = control_options
+      )
+    }, error = function(e2) { modelos[["Logistico_Bicompartimental"]] <- NULL })
+  })
+  
+  # 7. Midilli et al.
+  tryCatch({
+    start_midilli <- list(a = Y_max_obs, k = 0.05, n = 0.8, b = 0.01)
+    modelos[["Midilli"]] <- nlsLM(
+      PERDA_ACUMULADA ~ a * (1 - exp(-k * (TEMPO^n))) + b * TEMPO,
+      data = df,
+      start = start_midilli,
+      lower = c(a = Y_max_obs * 0.5, k = 1e-6, n = 0.1, b = -2.0),
+      upper = c(a = Y_limite, k = 2.0, n = 3.0, b = 2.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Midilli"]] <- NULL })
+  
+  # 8. Newton
+  tryCatch({
+    start_newton <- list(A = Y_max_obs, k = 0.05)
+    modelos[["Newton"]] <- nlsLM(
+      PERDA_ACUMULADA ~ A * (1 - exp(-k * TEMPO)),
+      data = df,
+      start = start_newton,
+      lower = c(A = Y_max_obs * 0.5, k = 1e-6),
+      upper = c(A = Y_limite, k = 2.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Newton"]] <- NULL })
+  
+  # 9. Page
+  tryCatch({
+    start_page <- list(A = Y_max_obs, k = 0.05, n = 0.9)
+    modelos[["Page"]] <- nlsLM(
+      PERDA_ACUMULADA ~ A * (1 - exp(-k * (TEMPO^n))),
+      data = df,
+      start = start_page,
+      lower = c(A = Y_max_obs * 0.5, k = 1e-6, n = 0.1),
+      upper = c(A = Y_limite, k = 2.0, n = 3.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Page"]] <- NULL })
+  
+  # 10. Page Modificado (Modified Page)
+  tryCatch({
+    start_page_mod <- list(A = Y_max_obs, k = 0.05, n = 0.9)
+    modelos[["Page_Modificado"]] <- nlsLM(
+      PERDA_ACUMULADA ~ A * (1 - exp(-((k * TEMPO)^n))),
+      data = df,
+      start = start_page_mod,
+      lower = c(A = Y_max_obs * 0.5, k = 1e-6, n = 0.1),
+      upper = c(A = Y_limite, k = 2.0, n = 3.0),
+      control = control_options
+    )
+  }, error = function(e) { modelos[["Page_Modificado"]] <- NULL })
+  
+  # 11. Thompson (apenas para TEMPO > 1 para evitar log(0) e log(1)=0)
+  tryCatch({
+    df_thompson <- df %>% filter(TEMPO > 1)
+    if (nrow(df_thompson) > 6) {
+      start_thompson <- list(a = 100, b = 10)
+      modelos[["Thompson"]] <- nlsLM(
+        PERDA_ACUMULADA ~ a * log(TEMPO) + b * (log(TEMPO))^2,
+        data = df_thompson,
+        start = start_thompson,
+        control = control_options
+      )
+    } else {
+      modelos[["Thompson"]] <- NULL
+    }
+  }, error = function(e) { modelos[["Thompson"]] <- NULL })
+  
+  return(modelos)
+}
+
+# Executar ajuste para todas as 24 repeticoes
+lista_reps      <- split(dados, dados$ID_SACO)
+ajustes_por_rep <- lapply(lista_reps, function(df_sub) {
+  ajustar_modelos_cinetica(df_sub, margem_assintota = 1.00)
+})
+```
+
+# 4. Geração da Tabela 3 do Manuscrito (Qualidade de Ajuste dos Modelos)
+
+A **Tabela 3** consolida os critérios estatísticos de seleção e qualidade de ajuste ao longo das 24 unidades experimentais (repetições):
+- **$	ext{AIC}$** e **$\Delta	ext{AIC}$** (diferença em relação ao melhor modelo);
+- **$R^2_{	ext{adj}}$** (Coeficiente de Determinação Ajustado);
+- **$	ext{MSE}$ ($	ext{g}^2$)**, **$	ext{RMSE}$ ($	ext{g}$)** e **$	ext{RSE}$ ($	ext{g}$)** devidamente separados e dimensionalmente corretos;
+- **Proporção de curvas com resíduos normais** pelo teste de Shapiro-Wilk ($p \ge 0{,}05$).
+
+```{r tabela_3_manuscrito}
+# Extrair metricas individuais de cada repeticao
+extrair_metricas_rep <- function(modelos, df_rep) {
+  res_lista <- list()
+  y_max_rep <- max(df_rep$PERDA_ACUMULADA, na.rm = TRUE)
+  
+  for (nome in names(modelos)) {
+    mod <- modelos[[nome]]
+    if (is.null(mod)) next
+    
+    df_eval <- if (nome == "Thompson") df_rep %>% filter(TEMPO > 1) else df_rep
+    
+    y_obs  <- df_eval$PERDA_ACUMULADA
+    y_pred <- predict(mod)
+    res    <- y_obs - y_pred
+    n      <- length(y_obs)
+    p      <- length(coef(mod))
+    
+    ss_res <- sum(res^2)
+    ss_tot <- sum((y_obs - mean(y_obs))^2)
+    
+    mse_val  <- mean(res^2)
+    rmse_val <- sqrt(mse_val)
+    rse_val  <- sqrt(ss_res / (n - p))
+    r2_adj   <- 1 - ((ss_res / (n - p)) / (ss_tot / (n - 1)))
+    aic_val  <- AIC(mod)
+    bic_val  <- BIC(mod)
+    
+    shapiro_p <- tryCatch(shapiro.test(res)$p.value, error = function(e) NA)
+    
+    res_lista[[nome]] <- data.frame(
+      ID_SACO          = as.character(unique(df_rep$ID_SACO)),
+      CULTIVAR         = as.character(unique(df_rep$CULTIVAR)),
+      PROCESS          = as.character(unique(df_rep$PROCESS)),
+      REPETICAO        = as.character(unique(df_rep$REPETICAO)),
+      Y_max_Obs_g      = y_max_rep,
+      Modelo           = nome,
+      n_Parametros     = p,
+      AIC              = aic_val,
+      BIC              = bic_val,
+      R2_ajustado      = r2_adj,
+      MSE_g2           = mse_val,
+      RMSE_g           = rmse_val,
+      RSE_g            = rse_val,
+      Shapiro_p        = shapiro_p,
+      Residuos_Normais = ifelse(!is.na(shapiro_p) & shapiro_p >= 0.05, 1, 0)
+    )
+  }
+  bind_rows(res_lista)
+}
+
+metricas_detalhadas <- map2_dfr(ajustes_por_rep, lista_reps, extrair_metricas_rep)
+
+# Nomes formatados para publicacao cientifica
+nomes_formatados <- c(
+  "Gompertz"                   = "Gompertz",
+  "Logistico"                  = "Logistic",
+  "Logistico_Bicompartimental" = "Two-compartment logistic",
+  "Midilli"                    = "Midilli et al.",
+  "Page"                       = "Page",
+  "Page_Modificado"            = "Modified Page",
+  "Dois_Termos"                = "Two terms",
+  "Exp_Dois_Termos"            = "Two-term exponential",
+  "Henderson_Pabis"            = "Henderson and Pabis",
+  "Newton"                     = "Newton",
+  "Thompson"                   = "Thompson"
+)
+
+# Construcao da Tabela 3 (Resumo Global por Modelo)
+tabela_3_manuscrito <- metricas_detalhadas %>%
+  group_by(Modelo) %>%
+  summarise(
+    Model_Name     = recode(first(Modelo), !!!nomes_formatados),
+    p              = first(n_Parametros),
+    Convergences   = paste0(n(), "/24"),
+    AIC_mean       = mean(AIC, na.rm = TRUE),
+    AIC_sd         = sd(AIC, na.rm = TRUE),
+    BIC_mean       = mean(BIC, na.rm = TRUE),
+    R2_adj_mean    = mean(R2_ajustado, na.rm = TRUE),
+    R2_adj_sd      = sd(R2_ajustado, na.rm = TRUE),
+    MSE_g2_mean    = mean(MSE_g2, na.rm = TRUE),
+    RMSE_g_mean    = mean(RMSE_g, na.rm = TRUE),
+    RMSE_g_sd      = sd(RMSE_g, na.rm = TRUE),
+    RSE_g_mean     = mean(RSE_g, na.rm = TRUE),
+    RSE_g_sd       = sd(RSE_g, na.rm = TRUE),
+    Shapiro_p_mean = mean(Shapiro_p, na.rm = TRUE),
+    Shapiro_p_sd   = sd(Shapiro_p, na.rm = TRUE),
+    Normality_pct  = round(100 * mean(Residuos_Normais, na.rm = TRUE), 1),
+    .groups        = "drop"
+  ) %>%
+  arrange(AIC_mean) %>%
+  mutate(
+    Delta_AIC     = round(AIC_mean - min(AIC_mean), 2),
+    AIC_fmt       = sprintf("%.2f ± %.2f", AIC_mean, AIC_sd),
+    R2_fmt        = sprintf("%.4f ± %.4f", R2_adj_mean, R2_adj_sd),
+    MSE_fmt       = sprintf("%.2f", MSE_g2_mean),
+    RMSE_fmt      = sprintf("%.2f ± %.2f", RMSE_g_mean, RMSE_g_sd),
+    RSE_fmt       = sprintf("%.2f ± %.2f", RSE_g_mean, RSE_g_sd),
+    Shapiro_p_fmt = sprintf("%.4f ± %.4f", Shapiro_p_mean, Shapiro_p_sd)
+  )
+
+# Exibir Tabela 3 formatada para o artigo (incluindo o p-valor de Shapiro-Wilk)
+tabela_3_exibicao <- tabela_3_manuscrito %>%
+  select(
+    Model               = Model_Name,
+    Parameters          = p,
+    Converged           = Convergences,
+    `AIC`               = AIC_fmt,
+    `Delta AIC`         = Delta_AIC,
+    `R2 adj`            = R2_fmt,
+    `MSE (g2)`          = MSE_fmt,
+    `RMSE (g)`          = RMSE_fmt,
+    `RSE (g)`           = RSE_fmt,
+    `Shapiro-Wilk p`    = Shapiro_p_fmt,
+    `Normal (%)`        = Normality_pct
+  )
+
+knitr::kable(
+  tabela_3_exibicao,
+  align = "lccrrrrrrrr",
+  caption = "Table 3. Goodness-of-fit statistics (mean ± SD across 24 experimental units) for nonlinear models describing dehydration kinetics of Urochloa spp."
+)
+```
+
+# 5. Geração da Tabela 4 do Manuscrito (Parâmetros Estimados e RSE por Tratamento)
+
+A **Tabela 4** apresenta os parâmetros estimados para os modelos selecionados (com foco nos principais modelos: **Gompertz**, **Logistic**, **Two-compartment logistic** e **Midilli et al.**, além da versão completa com todos os 11 modelos) desdobrados por **Cultivar** e **Processamento** (`0 = Unprocessed`, `1 = Processed`), incluindo:
+- Valores médios e erros-padrão ($	ext{Mean} \pm 	ext{SE}$) entre as repetições de cada tratamento;
+- Compartimentos fisicamente consistentes **$	ext{MS}_1$ ($	ext{g}$)** e **$	ext{MS}_2$ ($	ext{g}$)** do modelo Logístico Bicompartimental ($	ext{MS}_1 + 	ext{MS}_2 \le Y_{\max}$);
+- **$	ext{RSE}$ ($	ext{g}$)** correspondente a cada ajuste.
+
+```{r tabela_4_manuscrito}
+# Extrair parametros de todas as 24 repeticoes
+extrair_parametros_rep <- function(modelos, df_rep) {
+  id_saco   <- as.character(unique(df_rep$ID_SACO))
+  cultivar  <- as.character(unique(df_rep$CULTIVAR))
+  process   <- as.character(unique(df_rep$PROCESS))
+  repeticao <- as.character(unique(df_rep$REPETICAO))
+  y_max_rep <- max(df_rep$PERDA_ACUMULADA, na.rm = TRUE)
+  
+  map_dfr(names(modelos), function(nome) {
+    mod <- modelos[[nome]]
+    if (is.null(mod)) return(NULL)
+    
+    res    <- residuals(mod)
+    n      <- length(res)
+    p      <- length(coef(mod))
+    rse_g  <- sqrt(sum(res^2) / (n - p))
+    
+    df_p <- tidy(mod) %>%
+      mutate(
+        ID_SACO     = id_saco,
+        CULTIVAR    = cultivar,
+        PROCESS     = process,
+        REPETICAO   = repeticao,
+        Y_max_Obs_g = y_max_rep,
+        Modelo      = nome,
+        RSE_g       = rse_g,
+        .before     = 1
+      )
+    
+    # Adicionar explicitamente compartimentos a e b (em gramas) para o Dois Termos
+    if (nome == "Dois_Termos") {
+      coefs <- coef(mod)
+      a_g <- coefs["A_total"] * coefs["p"]
+      b_g <- coefs["A_total"] * (1 - coefs["p"])
+      df_extra_dt <- tibble(
+        ID_SACO     = id_saco,
+        CULTIVAR    = cultivar,
+        PROCESS     = process,
+        REPETICAO   = repeticao,
+        Y_max_Obs_g = y_max_rep,
+        Modelo      = nome,
+        RSE_g       = rse_g,
+        term        = c("a", "b"),
+        estimate    = c(a_g, b_g),
+        std.error   = NA_real_,
+        statistic   = NA_real_,
+        p.value     = NA_real_
+      )
+      df_p <- bind_rows(df_p, df_extra_dt)
+    }
+
+    # Adicionar explicitamente MS1 e MS2 (em gramas) para o Logistico Bicompartimental
+    if (nome == "Logistico_Bicompartimental") {
+      coefs <- coef(mod)
+      ms1 <- coefs["A_total"] * coefs["p"]
+      ms2 <- coefs["A_total"] * (1 - coefs["p"])
+      df_extra <- tibble(
+        ID_SACO     = id_saco,
+        CULTIVAR    = cultivar,
+        PROCESS     = process,
+        REPETICAO   = repeticao,
+        Y_max_Obs_g = y_max_rep,
+        Modelo      = nome,
+        RSE_g       = rse_g,
+        term        = c("MS1_g", "MS2_g", "MS_total_g"),
+        estimate    = c(ms1, ms2, ms1 + ms2),
+        std.error   = NA_real_,
+        statistic   = NA_real_,
+        p.value     = NA_real_
+      )
+      df_p <- bind_rows(df_p, df_extra)
+    }
+    return(df_p)
+  })
+}
+
+parametros_detalhados <- map2_dfr(ajustes_por_rep, lista_reps, extrair_parametros_rep)
+
+# Sumarizar por Modelo x Cultivar x Processamento (formato Tabela 4 do artigo)
+tabela_4_sumario <- parametros_detalhados %>%
+  group_by(Modelo, CULTIVAR, PROCESS, term) %>%
+  summarise(
+    Model_Name = recode(first(Modelo), !!!nomes_formatados),
+    n_reps     = n(),
+    Est_Mean   = mean(estimate, na.rm = TRUE),
+    Est_SE     = sd(estimate, na.rm = TRUE) / sqrt(n()),
+    RSE_Mean   = mean(RSE_g, na.rm = TRUE),
+    .groups    = "drop"
+  ) %>%
+  mutate(
+    Value_fmt = ifelse(
+      term %in% c("k", "k0", "k1", "k2", "p"),
+      sprintf("%.4f ± %.4f", Est_Mean, Est_SE),
+      sprintf("%.2f ± %.2f", Est_Mean, Est_SE)
+    ),
+    RSE_fmt = sprintf("%.2f", RSE_Mean)
+  )
+
+# Tabela 4A: Modelos Monofasicos Principais (Gompertz e Logistic)
+tabela_4_monofasicos <- tabela_4_sumario %>%
+  filter(Modelo %in% c("Gompertz", "Logistico")) %>%
+  select(Model = Model_Name, Cultivar = CULTIVAR, Processing = PROCESS, Parameter = term, Value_fmt, `RSE (g)` = RSE_fmt) %>%
+  pivot_wider(names_from = Parameter, values_from = Value_fmt) %>%
+  select(Model, Cultivar, Processing, a, b, k, `RSE (g)`)
+
+knitr::kable(
+  tabela_4_monofasicos,
+  align = "llccccc",
+  caption = "Table 4A. Parameter estimates (mean ± SE across replications) and Residual Standard Error (RSE, g) for Gompertz and Logistic models by cultivar and processing."
+)
+
+# Tabela 4B: Modelo Logistico Bicompartimental (com MS1 e MS2 fisicamente consistentes)
+tabela_4_bicompartimental <- tabela_4_sumario %>%
+  filter(
+    Modelo == "Logistico_Bicompartimental",
+    term %in% c("MS1_g", "MS2_g", "MS_total_g", "k1", "k2", "L")
+  ) %>%
+  select(Cultivar = CULTIVAR, Processing = PROCESS, Parameter = term, Value_fmt, `RSE (g)` = RSE_fmt) %>%
+  pivot_wider(names_from = Parameter, values_from = Value_fmt) %>%
+  select(Cultivar, Processing, `MS1 (g)` = MS1_g, `MS2 (g)` = MS2_g, `Total (g)` = MS_total_g, k1, k2, L, `RSE (g)`)
+
+knitr::kable(
+  tabela_4_bicompartimental,
+  align = "llccccccc",
+  caption = "Table 4B. Parameter estimates (mean ± SE across replications) and Residual Standard Error (RSE, g) for the mass-balance constrained Two-Compartment Logistic model (MS1 + MS2 <= Y_max)."
+)
+
+# Tabela 4C: Demais Modelos (Midilli, Page, Page Modificado, Dois Termos, etc.)
+tabela_4_demais <- tabela_4_sumario %>%
+  filter(!Modelo %in% c("Gompertz", "Logistico", "Logistico_Bicompartimental")) %>%
+  select(Model = Model_Name, Cultivar = CULTIVAR, Processing = PROCESS, Parameter = term, `Estimate ± SE` = Value_fmt, `RSE (g)` = RSE_fmt)
+
+knitr::kable(
+  head(tabela_4_demais, 24),
+  align = "lllccc",
+  caption = "Table 4C (Preview). Parameter estimates (mean ± SE) for additional evaluated models (complete table exported to Excel)."
+)
+```
+
+# 6. Exportação Formatada das Tabelas 3 e 4 para Excel (`.xlsx`)
+
+Este bloco exporta todas as tabelas prontas para inserção no manuscrito em um arquivo Excel organizado (`Tabelas_3_e_4_Manuscrito_Urochloa.xlsx`).
+
+```{r exportacao_tabelas_3_4}
+wb <- createWorkbook()
+
+# Estilo de cabecalho
+header_style <- createStyle(
+  fontColour = "#FFFFFF",
+  fgFill     = "#2C3E50",
+  halign     = "CENTER",
+  valign     = "CENTER",
+  textDecoration = "bold",
+  border     = "TopBottomLeftRight"
+)
+
+# Aba 1: Tabela 3 (Resumo Estatistico dos 11 Modelos)
+addWorksheet(wb, "Table_3_Goodness_of_Fit")
+writeData(wb, "Table_3_Goodness_of_Fit", tabela_3_exibicao)
+addStyle(wb, "Table_3_Goodness_of_Fit", header_style, rows = 1, cols = 1:ncol(tabela_3_exibicao), gridExpand = TRUE)
+setColWidths(wb, "Table_3_Goodness_of_Fit", cols = 1:ncol(tabela_3_exibicao), widths = "auto")
+
+# Aba 2: Tabela 4A (Gompertz e Logistico)
+addWorksheet(wb, "Table_4A_Gompertz_Logistic")
+writeData(wb, "Table_4A_Gompertz_Logistic", tabela_4_monofasicos)
+addStyle(wb, "Table_4A_Gompertz_Logistic", header_style, rows = 1, cols = 1:ncol(tabela_4_monofasicos), gridExpand = TRUE)
+setColWidths(wb, "Table_4A_Gompertz_Logistic", cols = 1:ncol(tabela_4_monofasicos), widths = "auto")
+
+# Aba 3: Tabela 4B (Logistico Bicompartimental Corrigido)
+addWorksheet(wb, "Table_4B_Two_Compartment")
+writeData(wb, "Table_4B_Two_Compartment", tabela_4_bicompartimental)
+addStyle(wb, "Table_4B_Two_Compartment", header_style, rows = 1, cols = 1:ncol(tabela_4_bicompartimental), gridExpand = TRUE)
+setColWidths(wb, "Table_4B_Two_Compartment", cols = 1:ncol(tabela_4_bicompartimental), widths = "auto")
+
+# Aba 4: Tabela 4C (Todos os 11 Modelos - Parametros Completos por Tratamento)
+addWorksheet(wb, "Table_4C_All_11_Models")
+writeData(wb, "Table_4C_All_11_Models", tabela_4_demais)
+addStyle(wb, "Table_4C_All_11_Models", header_style, rows = 1, cols = 1:ncol(tabela_4_demais), gridExpand = TRUE)
+setColWidths(wb, "Table_4C_All_11_Models", cols = 1:ncol(tabela_4_demais), widths = "auto")
+
+# Aba 5: Dados Brutos por Repeticao (Auditoria completa das 24 unidades)
+addWorksheet(wb, "Raw_Metrics_24_Reps")
+writeData(wb, "Raw_Metrics_24_Reps", metricas_detalhadas)
+addStyle(wb, "Raw_Metrics_24_Reps", header_style, rows = 1, cols = 1:ncol(metricas_detalhadas), gridExpand = TRUE)
+setColWidths(wb, "Raw_Metrics_24_Reps", cols = 1:ncol(metricas_detalhadas), widths = "auto")
+
+saveWorkbook(wb, "Tabelas_3_e_4_Manuscrito_Urochloa.xlsx", overwrite = TRUE)
+```
+
+
+# 7. Tabelas Gerais Consolidadas (Média Geral sem Separação por Processamento ou Cultivar)
+
+Esta seção adicional mantém intactos todos os códigos anteriores (Seções 4, 5 e 6) e acrescenta os resumos consolidados **sem separação por forma de processamento**:
+
+- **Tabela Geral de Qualidade de Ajuste (`Table_General_Fit`):** Métricas globais dos 11 modelos ($	ext{AIC}$, $\Delta	ext{AIC}$, $R^2_{	ext{adj}}$, $	ext{MSE}$ em $	ext{g}^2$, $	ext{RMSE}$ em $	ext{g}$, $	ext{RSE}$ em $	ext{g}$ e normalidade dos resíduos) considerando a média geral das 24 unidades experimentais.
+- **Tabela Geral de Parâmetros por Modelo (`Table_General_Model_Params`):** Estimativa média geral ($	ext{Mean} \pm 	ext{SE}$) de cada parâmetro do modelo ao longo de todas as 24 repetições (sem estratificar por processamento ou cultivar).
+- **Tabela Geral por Cultivar (`Table_General_Cultivar_Params`):** Estimativa média geral ($	ext{Mean} \pm 	ext{SE}$) por cultivar unificando os processamentos (`0` e `1`).
+
+```{r tabelas_gerais_sem_processamento}
+# 7.1. Tabela Geral de Qualidade de Ajuste (Média Geral dos 11 Modelos)
+tabela_geral_ajuste <- tabela_3_exibicao
+
+knitr::kable(
+  tabela_geral_ajuste,
+  align = "lccrrrrrrrr",
+  caption = "Table General 1. Overall goodness-of-fit parameters (mean ± SD across all 24 experimental units, pooled over processing methods and cultivars)."
+)
+
+# 7.2. Tabela Geral de Parâmetros do Modelo (Média Geral + Significância Estatística)
+tabela_geral_parametros_modelo <- parametros_detalhados %>%
+  group_by(Modelo, term) %>%
+  summarise(
+    Model_Name      = recode(first(Modelo), !!!nomes_formatados),
+    n_total         = n(),
+    Est_Mean        = mean(estimate, na.rm = TRUE),
+    Est_SD          = sd(estimate, na.rm = TRUE),
+    Est_SE          = sd(estimate, na.rm = TRUE) / sqrt(n()),
+    # 1) Media do p-valor individual (nlsLM) entre as repeticoes
+    Param_p_mean    = ifelse(all(is.na(p.value)), NA_real_, mean(p.value, na.rm = TRUE)),
+    # 2) Proporcao (%) de repeticoes onde o parametro foi significativo (p < 0.05)
+    Sig_Curves_pct  = ifelse(all(is.na(p.value)), NA_real_, round(100 * mean(p.value < 0.05, na.rm = TRUE), 1)),
+    # 3) Teste t global (H0: media do parametro = 0 nas n unidades experimentais)
+    Global_t_pval   = tryCatch(t.test(estimate, mu = 0)$p.value, error = function(e) NA_real_),
+    RSE_Mean        = mean(RSE_g, na.rm = TRUE),
+    RSE_SE          = sd(RSE_g, na.rm = TRUE) / sqrt(n()),
+    .groups         = "drop"
+  ) %>%
+  mutate(
+    Estimate_SE = ifelse(
+      term %in% c("k", "k0", "k1", "k2", "p"),
+      sprintf("%.4f ± %.4f", Est_Mean, Est_SE),
+      sprintf("%.2f ± %.2f", Est_Mean, Est_SE)
+    ),
+    Estimate_SD = ifelse(
+      term %in% c("k", "k0", "k1", "k2", "p"),
+      sprintf("%.4f ± %.4f", Est_Mean, Est_SD),
+      sprintf("%.2f ± %.2f", Est_Mean, Est_SD)
+    ),
+    # Formatar p-valor medio dos ajustes individuais (nlsLM)
+    `Mean Param p-value` = ifelse(
+      is.na(Param_p_mean),
+      "Derived",
+      ifelse(Param_p_mean < 0.0001, "< 0.0001", sprintf("%.4f", Param_p_mean))
+    ),
+    # Formatar p-valor do teste t global (H0: mu = 0) + estrelas de significancia
+    `Global p-value (H0=0)` = case_when(
+      is.na(Global_t_pval)   ~ "NA",
+      Global_t_pval < 0.0001 ~ "< 0.0001 ***",
+      Global_t_pval < 0.001  ~ sprintf("%.4f ***", Global_t_pval),
+      Global_t_pval < 0.01   ~ sprintf("%.4f **", Global_t_pval),
+      Global_t_pval < 0.05   ~ sprintf("%.4f *", Global_t_pval),
+      TRUE                   ~ sprintf("%.4f ns", Global_t_pval)
+    ),
+    `Sig. Reps (%)` = ifelse(is.na(Sig_Curves_pct), "Derived", sprintf("%.1f%%", Sig_Curves_pct)),
+    RSE_fmt = sprintf("%.2f ± %.2f", RSE_Mean, RSE_SE)
+  ) %>%
+  select(
+    Model                    = Model_Name,
+    Parameter                = term,
+    n                        = n_total,
+    `Mean ± SE`              = Estimate_SE,
+    `Mean ± SD`              = Estimate_SD,
+    `Mean Param p-value`,
+    `Sig. Reps (%)`,
+    `Global p-value (H0=0)`,
+    `RSE (g)`                = RSE_fmt
+  )
+
+knitr::kable(
+  tabela_geral_parametros_modelo,
+  align = "llccccccc",
+  caption = "Table General 2. Overall model parameters (Mean ± SE and Mean ± SD across all 24 experimental units), parameter significance (mean nlsLM p-value, % of significant replications at p < 0.05, and global one-sample t-test p-value against zero), and RSE (g)."
+)
+
+# 7.3. Tabela Geral por Cultivar (Média Geral unificando Processamento 0 e 1)
+tabela_geral_cultivar_sumario <- parametros_detalhados %>%
+  group_by(Modelo, CULTIVAR, term) %>%
+  summarise(
+    Model_Name = recode(first(Modelo), !!!nomes_formatados),
+    n_reps     = n(),
+    Est_Mean   = mean(estimate, na.rm = TRUE),
+    Est_SE     = sd(estimate, na.rm = TRUE) / sqrt(n()),
+    RSE_Mean   = mean(RSE_g, na.rm = TRUE),
+    .groups    = "drop"
+  ) %>%
+  mutate(
+    Value_fmt = ifelse(
+      term %in% c("k", "k0", "k1", "k2", "p"),
+      sprintf("%.4f ± %.4f", Est_Mean, Est_SE),
+      sprintf("%.2f ± %.2f", Est_Mean, Est_SE)
+    ),
+    RSE_fmt = sprintf("%.2f", RSE_Mean)
+  )
+
+# Resumo por Cultivar para os modelos principais (Gompertz, Logistico e Logistico Bicompartimental)
+tabela_geral_cultivar_principais <- tabela_geral_cultivar_sumario %>%
+  filter(
+    Modelo %in% c("Gompertz", "Logistico", "Logistico_Bicompartimental"),
+    term %in% c("a", "b", "k", "MS1_g", "MS2_g", "MS_total_g", "k1", "k2", "L")
+  ) %>%
+  select(Model = Model_Name, Cultivar = CULTIVAR, Parameter = term, `Mean ± SE` = Value_fmt, `RSE (g)` = RSE_fmt)
+
+knitr::kable(
+  tabela_geral_cultivar_principais,
+  align = "lllcc",
+  caption = "Table General 3. Overall parameter estimates by cultivar (pooled across processing methods, Mean ± SE) and RSE (g)."
+)
+```
+
+# 8. Exportação das Tabelas Gerais para a Planilha Excel
+
+```{r exportacao_tabelas_gerais}
+# Reabrir a planilha gerada na Seção 6 e acrescentar as novas abas gerais
+wb_geral <- loadWorkbook("Tabelas_3_e_4_Manuscrito_Urochloa.xlsx")
+
+addWorksheet(wb_geral, "General_Fit_All_Models")
+writeData(wb_geral, "General_Fit_All_Models", tabela_geral_ajuste)
+addStyle(wb_geral, "General_Fit_All_Models", header_style, rows = 1, cols = 1:ncol(tabela_geral_ajuste), gridExpand = TRUE)
+setColWidths(wb_geral, "General_Fit_All_Models", cols = 1:ncol(tabela_geral_ajuste), widths = "auto")
+
+addWorksheet(wb_geral, "General_Params_By_Model")
+writeData(wb_geral, "General_Params_By_Model", tabela_geral_parametros_modelo)
+addStyle(wb_geral, "General_Params_By_Model", header_style, rows = 1, cols = 1:ncol(tabela_geral_parametros_modelo), gridExpand = TRUE)
+setColWidths(wb_geral, "General_Params_By_Model", cols = 1:ncol(tabela_geral_parametros_modelo), widths = "auto")
+
+addWorksheet(wb_geral, "General_Params_By_Cultivar")
+writeData(wb_geral, "General_Params_By_Cultivar", tabela_geral_cultivar_principais)
+addStyle(wb_geral, "General_Params_By_Cultivar", header_style, rows = 1, cols = 1:ncol(tabela_geral_cultivar_principais), gridExpand = TRUE)
+setColWidths(wb_geral, "General_Params_By_Cultivar", cols = 1:ncol(tabela_geral_cultivar_principais), widths = "auto")
+
+saveWorkbook(wb_geral, "Tabelas_3_e_4_Manuscrito_Urochloa.xlsx", overwrite = TRUE)
+```
+
+
+# 9. Análise Entre Modelos (*Between-Model Tests*) e Intervalos de Incerteza ($k$, $k_1$ e $k_2$)
+
+Esta seção realiza a comparação formal entre modelos ajustados sobre as mesmas 24 unidades experimentais (`ID_SACO` como blocos pareados):
+- **Intervalos de Incerteza:** Intervalo de Confiança de 95% via distribuição $t$ de Student ($	ext{Mean} \pm t_{0{,}975;\,n-1}\cdot	ext{SE}$) e intervalo empírico não paramétrico ($P_{2{,}5}	ext{--}P_{97{,}5}$) para a taxa geral $k$ (8 modelos) e para as taxas compartimentais ordenadas $k_1$ (fase rápida) e $k_2$ (fase lenta) nos 3 modelos bicompartimentais (*Two terms*, *Two-term exponential* e *Two-compartment logistic*).
+- **Testes Pareados Entre Modelos:** Teste não paramétrico de Friedman bloqueado por `ID_SACO`, seguido de comparações pareadas de Wilcoxon com ajuste de Holm para controle de erro tipo I.
+
+```{r analise_entre_modelos_taxas, fig.width=11, fig.height=6}
+# 9.1. Padronizar taxas entre os modelos (k_geral, k1_rapido e k2_lento)
+taxas_modelos <- parametros_detalhados %>%
+  filter(
+    (Modelo %in% c("Gompertz", "Logistico", "Midilli", "Page", "Page_Modificado",
+                   "Henderson_Pabis", "Newton") & term == "k") |
+    (Modelo == "Exp_Dois_Termos" & term %in% c("k", "f")) |
+    (Modelo %in% c("Dois_Termos", "Logistico_Bicompartimental") & term %in% c("k0", "k1", "k2"))
+  ) %>%
+  select(ID_SACO, CULTIVAR, PROCESS, Modelo, term, estimate) %>%
+  group_by(ID_SACO, CULTIVAR, PROCESS, Modelo) %>%
+  summarise(
+    Model_Name = recode(first(Modelo), !!!nomes_formatados),
+    k_geral = ifelse(any(term == "k"), estimate[term == "k"][1], NA_real_),
+    k1_rapido = case_when(
+      first(Modelo) == "Exp_Dois_Termos" ~ estimate[term == "k"][1],
+      first(Modelo) %in% c("Dois_Termos", "Logistico_Bicompartimental") ~ max(estimate[term %in% c("k0", "k1", "k2")]),
+      TRUE ~ NA_real_
+    ),
+    k2_lento = case_when(
+      first(Modelo) == "Exp_Dois_Termos" ~ estimate[term == "k"][1] * estimate[term == "f"][1],
+      first(Modelo) %in% c("Dois_Termos", "Logistico_Bicompartimental") ~ min(estimate[term %in% c("k0", "k1", "k2")]),
+      TRUE ~ NA_real_
+    ),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(cols = c(k_geral, k1_rapido, k2_lento), names_to = "Rate_Type", values_to = "Estimate") %>%
+  filter(!is.na(Estimate)) %>%
+  mutate(
+    Rate_Label = recode(
+      Rate_Type,
+      "k_geral"   = "Overall Rate (k)",
+      "k1_rapido" = "Fast Compartment Rate (k1)",
+      "k2_lento"  = "Slow Compartment Rate (k2)"
+    )
+  )
+
+# 9.2. Tabela de Intervalos de Incerteza (IC 95% t-Student e Quantis P2.5 - P97.5)
+tabela_incerteza_taxas <- taxas_modelos %>%
+  group_by(Rate_Label, Model_Name) %>%
+  summarise(
+    n          = n(),
+    Mean       = mean(Estimate, na.rm = TRUE),
+    SD         = sd(Estimate, na.rm = TRUE),
+    SE         = sd(Estimate, na.rm = TRUE) / sqrt(n()),
+    CI95_Lower = Mean - qt(0.975, df = n() - 1) * SE,
+    CI95_Upper = Mean + qt(0.975, df = n() - 1) * SE,
+    Median     = median(Estimate, na.rm = TRUE),
+    Q025       = as.numeric(quantile(Estimate, 0.025, na.rm = TRUE)),
+    Q975       = as.numeric(quantile(Estimate, 0.975, na.rm = TRUE)),
+    .groups    = "drop"
+  ) %>%
+  arrange(Rate_Label, desc(Mean)) %>%
+  mutate(
+    `Mean ± SE`             = sprintf("%.4f ± %.4f", Mean, SE),
+    `95% CI (t-dist)`       = sprintf("[%.4f; %.4f]", CI95_Lower, CI95_Upper),
+    `Median [2.5%–97.5%]`   = sprintf("%.4f [%.4f; %.4f]", Median, Q025, Q975)
+  )
+
+tabela_incerteza_exibicao <- tabela_incerteza_taxas %>%
+  select(
+    Parameter              = Rate_Label,
+    Model                  = Model_Name,
+    n,
+    `Mean ± SE`,
+    `95% CI (t-dist)`,
+    `Median [2.5%–97.5%]`
+  )
+
+knitr::kable(
+  tabela_incerteza_exibicao,
+  align = "llcccc",
+  caption = "Table General 4. Between-model comparison and uncertainty intervals (95% confidence intervals and 2.5th–97.5th empirical percentiles) for drying rate constants (k, k1, and k2)."
+)
+
+# 9.3. Testes Globais de Friedman (blocos = ID_SACO) e Comparações Pareadas de Wilcoxon (Holm)
+executar_testes_entre_modelos <- function(rate_label_target) {
+  df_sub <- taxas_modelos %>%
+    filter(Rate_Label == rate_label_target) %>%
+    select(ID_SACO, Model_Name, Estimate) %>%
+    pivot_wider(names_from = Model_Name, values_from = Estimate) %>%
+    drop_na()
+  
+  mat <- as.matrix(df_sub[, -1])
+  fried <- friedman.test(mat)
+  
+  df_long <- df_sub %>% pivot_longer(-ID_SACO, names_to = "Model_Name", values_to = "Estimate")
+  pw <- pairwise.wilcox.test(df_long$Estimate, df_long$Model_Name, paired = TRUE, p.adjust.method = "holm")
+  
+  pw_df <- as.data.frame(as.table(pw$p.value)) %>%
+    filter(!is.na(Freq)) %>%
+    rename(Model_1 = Var1, Model_2 = Var2, p_adj_Holm = Freq) %>%
+    mutate(
+      Parameter    = rate_label_target,
+      p_adj_fmt    = ifelse(p_adj_Holm < 0.0001, "< 0.0001", sprintf("%.4f", p_adj_Holm)),
+      Significance = case_when(
+        p_adj_Holm < 0.001 ~ "***",
+        p_adj_Holm < 0.01  ~ "**",
+        p_adj_Holm < 0.05  ~ "*",
+        TRUE               ~ "ns"
+      ),
+      .before = 1
+    )
+  
+  fried_df <- tibble(
+    Parameter   = rate_label_target,
+    n_Blocks    = nrow(df_sub),
+    n_Models    = ncol(mat),
+    Friedman_X2 = round(as.numeric(fried$statistic), 4),
+    df          = as.numeric(fried$parameter),
+    p_value     = ifelse(fried$p.value < 0.0001, "< 0.0001", sprintf("%.4e", fried$p.value))
+  )
+  
+  list(Friedman_Summary = fried_df, Pairwise_Wilcoxon = pw_df)
+}
+
+res_k_all <- executar_testes_entre_modelos("Overall Rate (k)")
+res_k1    <- executar_testes_entre_modelos("Fast Compartment Rate (k1)")
+res_k2    <- executar_testes_entre_modelos("Slow Compartment Rate (k2)")
+
+tabela_friedman_global <- bind_rows(
+  res_k_all$Friedman_Summary,
+  res_k1$Friedman_Summary,
+  res_k2$Friedman_Summary
+)
+
+tabela_wilcoxon_pareado <- bind_rows(
+  res_k_all$Pairwise_Wilcoxon,
+  res_k1$Pairwise_Wilcoxon,
+  res_k2$Pairwise_Wilcoxon
+)
+
+knitr::kable(
+  tabela_friedman_global,
+  align = "lccccc",
+  caption = "Table General 5. Global Friedman block tests comparing drying rate parameterizations across the 24 experimental units."
+)
+
+knitr::kable(
+  tabela_wilcoxon_pareado %>% select(Parameter, Model_1, Model_2, p_adj_fmt, Significance),
+  align = "lllcc",
+  caption = "Table General 6. Pairwise paired Wilcoxon signed-rank tests (Holm-adjusted p-values) between models for k, k1, and k2."
+)
+
+# 9.4. Gráfico Forest Plot com Intervalos de Incerteza (IC 95% t-Student e P2.5-P97.5)
+ggplot(tabela_incerteza_taxas, aes(x = reorder(Model_Name, Mean), y = Mean, color = Rate_Label)) +
+  geom_linerange(aes(ymin = Q025, ymax = Q975), linewidth = 0.7, alpha = 0.35) +
+  geom_pointrange(aes(ymin = CI95_Lower, ymax = CI95_Upper), size = 0.65, linewidth = 1.0) +
+  coord_flip() +
+  facet_wrap(~ Rate_Label, scales = "free") +
+  labs(
+    title    = "Between-Model Comparison of Drying Rate Constants",
+    subtitle = "Points = mean; thick bars = 95% confidence interval (t-dist); thin bars = 2.5th–97.5th percentile range",
+    x        = "Nonlinear Model",
+    y        = expression(paste("Estimated Rate Constant (", h^{-1}, ")"))
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "none",
+    strip.text      = element_text(face = "bold", size = 10)
+  )
+
+# 9.5. Exportar novas abas para o arquivo Excel
+wb_final <- loadWorkbook("Tabelas_3_e_4_Manuscrito_Urochloa.xlsx")
+
+addWorksheet(wb_final, "Rate_Uncertainty_Intervals")
+writeData(wb_final, "Rate_Uncertainty_Intervals", tabela_incerteza_exibicao)
+addStyle(wb_final, "Rate_Uncertainty_Intervals", header_style, rows = 1, cols = 1:ncol(tabela_incerteza_exibicao), gridExpand = TRUE)
+setColWidths(wb_final, "Rate_Uncertainty_Intervals", cols = 1:ncol(tabela_incerteza_exibicao), widths = "auto")
+
+addWorksheet(wb_final, "Between_Model_Friedman")
+writeData(wb_final, "Between_Model_Friedman", tabela_friedman_global)
+addStyle(wb_final, "Between_Model_Friedman", header_style, rows = 1, cols = 1:ncol(tabela_friedman_global), gridExpand = TRUE)
+setColWidths(wb_final, "Between_Model_Friedman", cols = 1:ncol(tabela_friedman_global), widths = "auto")
+
+addWorksheet(wb_final, "Between_Model_Wilcoxon")
+writeData(wb_final, "Between_Model_Wilcoxon", tabela_wilcoxon_pareado)
+addStyle(wb_final, "Between_Model_Wilcoxon", header_style, rows = 1, cols = 1:ncol(tabela_wilcoxon_pareado), gridExpand = TRUE)
+setColWidths(wb_final, "Between_Model_Wilcoxon", cols = 1:ncol(tabela_wilcoxon_pareado), widths = "auto")
+
+saveWorkbook(wb_final, "Tabelas_3_e_4_Manuscrito_Urochloa.xlsx", overwrite = TRUE)
+```
+
+
+# 10. Avaliação de Valores Observados vs. Preditos e Curvas Ajustadas por Cultivar
+
+Esta seção complementa as análises anteriores com uma **verificação formal de concordância e viés entre valores observados e preditos** ($n = 408$ observações pareadas por modelo) e gera os **gráficos por cultivar** comparando os pontos observados no campo com as curvas estimadas pelos modelos não lineares:
+
+- **Métricas de Concordância Observado vs. Predito (`Obs_vs_Pred_Metrics`):**
+  - Coeficiente de Correlação de Pearson ($r$) e Coeficiente de Correlação de Concordância de Lin ($\text{CCC}$, que penaliza desvios da linha de identidade $1:1$);
+  - Regressão Linear de Calibração ($	ext{Observed} = \beta_0 + \beta_1 \cdot \text{Predicted}$), testando viés sistemático de intercepto ($\beta_0 = 0$) e viés proporcional de inclinação ($\beta_1 = 1$);
+  - Erro Médio ($	ext{Mean Bias} = \frac{1}{n}\sum(Y_{\text{obs}} - \hat{Y})$, em $\text{g}$), Erro Absoluto Médio ($	ext{MAE}$, em $\text{g}$), Erro Percentual Absoluto Médio ($	ext{MAPE}$, em $\%$) e $\text{RMSE}$ ($	ext{g}$).
+- **Gráficos por Cultivar (`facet_wrap(~ CULTIVAR)`):**
+  - **Figura A:** Curvas médias estimadas de **todos os 11 modelos não lineares** sobrepostas aos pontos observados por cultivar (média $\pm$ DP em cada tempo de secagem).
+  - **Figura B:** Gráfico de dispersão **Observado vs. Predito** ($1:1$ identity line) para **todos os 11 modelos**, desdobrado por cultivar para diagnóstico visual de viés e dispersão.
+
+```{r analise_observado_vs_predito, fig.width=12, fig.height=8}
+# 10.1. Gerar valores preditos ponto a ponto (ID_SACO x TEMPO) para cada modelo ajustado
+predicoes_observadas <- map2_dfr(ajustes_por_rep, lista_reps, function(modelos, df_rep) {
+  map_dfr(names(modelos), function(nome) {
+    mod <- modelos[[nome]]
+    if (is.null(mod)) return(NULL)
+    
+    df_eval <- if (nome == "Thompson") df_rep %>% filter(TEMPO > 1) else df_rep
+    
+    df_eval %>%
+      transmute(
+        ID_SACO    = as.character(ID_SACO),
+        CULTIVAR   = as.character(CULTIVAR),
+        PROCESS    = as.character(PROCESS),
+        REPETICAO  = as.character(REPETICAO),
+        TEMPO      = TEMPO,
+        Modelo     = nome,
+        Model_Name = recode(nome, !!!nomes_formatados),
+        Observed   = PERDA_ACUMULADA,
+        Predicted  = as.numeric(predict(mod)),
+        Residual   = Observed - Predicted
+      )
+  })
+})
+
+# 10.2. Métricas de Concordância e Calibração (Observado vs. Predito)
+tabela_obs_vs_pred <- predicoes_observadas %>%
+  group_by(Modelo, Model_Name) %>%
+  summarise(
+    n_obs         = n(),
+    Mean_Obs      = mean(Observed, na.rm = TRUE),
+    Mean_Pred     = mean(Predicted, na.rm = TRUE),
+    Mean_Bias_g   = mean(Residual, na.rm = TRUE),
+    MAE_g         = mean(abs(Residual), na.rm = TRUE),
+    RMSE_g        = sqrt(mean(Residual^2, na.rm = TRUE)),
+    MAPE_pct      = mean(abs(Residual / Observed) * 100, na.rm = TRUE),
+    Pearson_r     = cor(Observed, Predicted, use = "complete.obs"),
+    # Lin's Concordance Correlation Coefficient (CCC)
+    Lin_CCC       = {
+      mx <- mean(Observed); my <- mean(Predicted)
+      vx <- var(Observed);  vy <- var(Predicted)
+      cxy <- cov(Observed, Predicted)
+      (2 * cxy) / (vx + vy + (mx - my)^2)
+    },
+    # Regressao de calibracao: Observed ~ Predicted (ideal: intercepto = 0, inclinacao = 1)
+    Calib_Intercept = coef(lm(Observed ~ Predicted))[1],
+    Calib_Slope     = coef(lm(Observed ~ Predicted))[2],
+    Calib_R2        = summary(lm(Observed ~ Predicted))$r.squared,
+    .groups         = "drop"
+  ) %>%
+  arrange(RMSE_g) %>%
+  mutate(
+    `Bias (g)`       = sprintf("%.2f", Mean_Bias_g),
+    `MAE (g)`        = sprintf("%.2f", MAE_g),
+    `RMSE (g)`       = sprintf("%.2f", RMSE_g),
+    `MAPE (%)`       = sprintf("%.2f", MAPE_pct),
+    `Pearson r`      = sprintf("%.4f", Pearson_r),
+    `Lin CCC`        = sprintf("%.4f", Lin_CCC),
+    `Slope (1:1)`    = sprintf("%.4f", Calib_Slope),
+    `Intercept (g)`  = sprintf("%.2f", Calib_Intercept)
+  )
+
+tabela_obs_vs_pred_exibicao <- tabela_obs_vs_pred %>%
+  select(
+    Model          = Model_Name,
+    n              = n_obs,
+    `Bias (g)`,
+    `MAE (g)`,
+    `RMSE (g)`,
+    `MAPE (%)`,
+    `Pearson r`,
+    `Lin CCC`,
+    `Slope (1:1)`,
+    `Intercept (g)`
+  )
+
+knitr::kable(
+  tabela_obs_vs_pred_exibicao,
+  align = "lcrrrrrrrr",
+  caption = "Table General 7. Agreement and calibration metrics between observed and predicted cumulative water loss across all 11 nonlinear models."
+)
+
+# 10.3. Métricas Observado vs. Predito desdobradas por Cultivar (Todos os 11 Modelos)
+todos_os_modelos <- names(nomes_formatados)
+
+tabela_obs_pred_cultivar <- predicoes_observadas %>%
+  filter(Modelo %in% todos_os_modelos) %>%
+  group_by(CULTIVAR, Model_Name) %>%
+  summarise(
+    n_obs     = n(),
+    MAE_g     = mean(abs(Residual), na.rm = TRUE),
+    RMSE_g    = sqrt(mean(Residual^2, na.rm = TRUE)),
+    Bias_g    = mean(Residual, na.rm = TRUE),
+    Lin_CCC   = {
+      mx <- mean(Observed); my <- mean(Predicted)
+      vx <- var(Observed);  vy <- var(Predicted)
+      cxy <- cov(Observed, Predicted)
+      (2 * cxy) / (vx + vy + (mx - my)^2)
+    },
+    .groups   = "drop"
+  ) %>%
+  arrange(CULTIVAR, RMSE_g) %>%
+  mutate(
+    `Bias (g)` = sprintf("%.2f", Bias_g),
+    `MAE (g)`  = sprintf("%.2f", MAE_g),
+    `RMSE (g)` = sprintf("%.2f", RMSE_g),
+    `Lin CCC`  = sprintf("%.4f", Lin_CCC)
+  ) %>%
+  select(Cultivar = CULTIVAR, Model = Model_Name, n = n_obs, `Bias (g)`, `MAE (g)`, `RMSE (g)`, `Lin CCC`)
+
+knitr::kable(
+  tabela_obs_pred_cultivar,
+  align = "llcrrrr",
+  caption = "Table General 8. Observed vs. predicted agreement metrics by Urochloa cultivar across all 11 nonlinear models."
+)
+```
+
+## 10.4. Gráfico 1: Valores Observados (Pontos) vs. Curvas Estimadas pelos Modelos por Cultivar
+
+```{r grafico_curvas_por_cultivar, fig.width=12, fig.height=8}
+# 1. Pontos observados sumarizados por Cultivar e Tempo (Média ± DP)
+obs_cultivar_tempo <- dados %>%
+  group_by(CULTIVAR, TEMPO) %>%
+  summarise(
+    Obs_Mean = mean(PERDA_ACUMULADA, na.rm = TRUE),
+    Obs_SD   = sd(PERDA_ACUMULADA, na.rm = TRUE),
+    .groups  = "drop"
+  )
+
+# 2. Gerar curvas contínuas para TODOS os 11 modelos (para Thompson usa-se TEMPO >= 2 para evitar log(0))
+tempo_seq <- seq(0, max(dados$TEMPO, na.rm = TRUE), length.out = 160)
+
+curvas_continuas_cultivar <- map2_dfr(ajustes_por_rep, lista_reps, function(modelos, df_rep) {
+  cult_atual <- as.character(unique(df_rep$CULTIVAR))
+  id_atual   <- as.character(unique(df_rep$ID_SACO))
+  
+  map_dfr(todos_os_modelos, function(nome) {
+    mod <- modelos[[nome]]
+    if (is.null(mod)) return(NULL)
+    
+    t_eval <- if (nome == "Thompson") tempo_seq[tempo_seq >= 2] else tempo_seq
+    newdata_grid <- data.frame(TEMPO = t_eval)
+    pred_vals <- tryCatch(as.numeric(predict(mod, newdata = newdata_grid)), error = function(e) rep(NA_real_, length(t_eval)))
+    
+    tibble(
+      ID_SACO    = id_atual,
+      CULTIVAR   = cult_atual,
+      TEMPO      = t_eval,
+      Modelo     = nome,
+      Model_Name = recode(nome, !!!nomes_formatados),
+      Predicted  = pred_vals
+    )
+  })
+}) %>%
+  group_by(CULTIVAR, Model_Name, TEMPO) %>%
+  summarise(
+    Pred_Mean = mean(Predicted, na.rm = TRUE),
+    .groups   = "drop"
+  )
+
+# Paleta distinta para 11 modelos
+paleta_11_modelos <- c(
+  "Gompertz"                   = "#1B4F72",
+  "Logistic"                   = "#D35400",
+  "Two-compartment logistic"   = "#117A65",
+  "Midilli et al."             = "#8E44AD",
+  "Page"                       = "#2E86C1",
+  "Modified Page"              = "#28B463",
+  "Two terms"                  = "#C0392B",
+  "Two-term exponential"       = "#D4AC0D",
+  "Henderson and Pabis"        = "#5D6D7E",
+  "Newton"                     = "#AF7AC5",
+  "Thompson"                   = "#E67E22"
+)
+
+# 3. Plotar pontos observados (com barras de erro DP) + curvas estimadas de TODOS os 11 modelos por cultivar
+ggplot() +
+  geom_errorbar(
+    data = obs_cultivar_tempo,
+    aes(x = TEMPO, ymin = Obs_Mean - Obs_SD, ymax = Obs_Mean + Obs_SD),
+    width = 1.5, color = "grey45", alpha = 0.55
+  ) +
+  geom_point(
+    data = obs_cultivar_tempo,
+    aes(x = TEMPO, y = Obs_Mean, shape = "Observed (Mean ± SD)"),
+    size = 2.5, color = "black", fill = "black"
+  ) +
+  geom_line(
+    data = curvas_continuas_cultivar,
+    aes(x = TEMPO, y = Pred_Mean, color = Model_Name),
+    linewidth = 0.85, alpha = 0.9
+  ) +
+  facet_wrap(~ CULTIVAR, ncol = 2) +
+  scale_shape_manual(name = "", values = c("Observed (Mean ± SD)" = 16)) +
+  scale_color_manual(values = paleta_11_modelos) +
+  guides(color = guide_legend(ncol = 4)) +
+  labs(
+    title    = "Observed Data vs. All 11 Nonlinear Model Curves by Urochloa Cultivar",
+    subtitle = "Points = observed cumulative water loss (mean ± SD across replications); lines = mean fitted curves for all 11 models",
+    x        = "Drying Time (h)",
+    y        = "Cumulative Water Loss (g)",
+    color    = "Nonlinear Model"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position  = "bottom",
+    legend.box       = "vertical",
+    strip.background = element_rect(fill = "#2C3E50"),
+    strip.text       = element_text(color = "white", face = "bold", size = 11),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 10.5. Gráfico 2: Diagnóstico de Concordância Observado vs. Predito (Linha 1:1) por Cultivar
+
+```{r grafico_dispersao_1_1_cultivar, fig.width=12, fig.height=8}
+ggplot(predicoes_observadas, aes(x = Predicted, y = Observed, color = Model_Name)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black", linewidth = 0.8) +
+  geom_point(alpha = 0.45, size = 1.6) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.8) +
+  facet_wrap(~ CULTIVAR, ncol = 2) +
+  scale_color_manual(values = paleta_11_modelos) +
+  guides(color = guide_legend(ncol = 4)) +
+  labs(
+    title    = "Observed vs. Predicted Cumulative Water Loss by Cultivar (All 11 Models, 1:1 Agreement)",
+    subtitle = "Dashed black line = 1:1 identity line (y = x); solid lines = linear calibration trends for each model",
+    x        = "Predicted Cumulative Water Loss (g)",
+    y        = "Observed Cumulative Water Loss (g)",
+    color    = "Nonlinear Model"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position  = "bottom",
+    strip.background = element_rect(fill = "#2C3E50"),
+    strip.text       = element_text(color = "white", face = "bold", size = 11),
+    panel.grid.minor = element_blank()
+  )
+```
+
+## 10.6. Exportação das Análises Observado vs. Predito para o Excel
+
+```{r exportacao_obs_vs_pred}
+wb_v5 <- loadWorkbook("Tabelas_3_e_4_Manuscrito_Urochloa.xlsx")
+
+addWorksheet(wb_v5, "Obs_vs_Pred_All_Models")
+writeData(wb_v5, "Obs_vs_Pred_All_Models", tabela_obs_vs_pred_exibicao)
+addStyle(wb_v5, "Obs_vs_Pred_All_Models", header_style, rows = 1, cols = 1:ncol(tabela_obs_vs_pred_exibicao), gridExpand = TRUE)
+setColWidths(wb_v5, "Obs_vs_Pred_All_Models", cols = 1:ncol(tabela_obs_vs_pred_exibicao), widths = "auto")
+
+addWorksheet(wb_v5, "Obs_vs_Pred_By_Cultivar")
+writeData(wb_v5, "Obs_vs_Pred_By_Cultivar", tabela_obs_pred_cultivar)
+addStyle(wb_v5, "Obs_vs_Pred_By_Cultivar", header_style, rows = 1, cols = 1:ncol(tabela_obs_pred_cultivar), gridExpand = TRUE)
+setColWidths(wb_v5, "Obs_vs_Pred_By_Cultivar", cols = 1:ncol(tabela_obs_pred_cultivar), widths = "auto")
+
+saveWorkbook(wb_v5, "Tabelas_3_e_4_Manuscrito_Urochloa.xlsx", overwrite = TRUE)
+```
