@@ -1,0 +1,1191 @@
+---
+title: "Cinética de Desidratação em Forrageiras (*Urochloa* spp.)"
+subtitle: "Ajuste, comparação e diagnóstico de 12 modelos cinéticos — v20 (massa inicial por saco)"
+author: "Eduardo Peixoto et al."
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    keep_tex: true
+  word_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+papersize: a4
+geometry: margin=2.2cm
+header-includes:
+  - \usepackage{array}
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{pdflscape}
+params:
+  arquivo_dados: "Campo.xlsx"
+  exportar_excel: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = FALSE,
+                      fig.width = 10, fig.height = 6, dpi = 300)
+options(stringsAsFactors = FALSE)
+
+tabela_relatorio <- function(x, digits = getOption("digits"), caption = NULL,
+                             align = NULL, landscape = NULL, max_colunas = 7L,
+                             escape = TRUE, ...) {
+  x <- as.data.frame(x, check.names = FALSE)
+  if (ncol(x) == 0L) {
+    return(knitr::kable(x, digits = digits, caption = caption, align = align, ...))
+  }
+
+  # Em Word/HTML, devolve tabela normal sem fatiar nem usar landscape LaTeX
+  if (!knitr::is_latex_output()) {
+    return(knitr::kable(x, digits = digits, caption = caption, align = align, ...))
+  }
+
+  # Decide automaticamente se a tabela é larga para entrar em paisagem
+  usar_landscape <- if (is.null(landscape)) (ncol(x) >= 6L) else isTRUE(landscape)
+
+  sanitizar_texto <- function(v) {
+    if (is.null(v)) return(v)
+    v <- as.character(v)
+    v <- gsub("\u207b\u00b9", " (h^-1_FLAG)", v, fixed = TRUE)
+    v <- gsub("\u207b\u207f", " (h^-n_FLAG)", v, fixed = TRUE)
+    v <- gsub("\u2013", "-", v, fixed = TRUE)
+    v <- gsub("\u2014", "--", v, fixed = TRUE)
+    v
+  }
+
+  escapar_latex <- function(s) {
+    if (is.null(s)) return(NULL)
+    s <- sanitizar_texto(s)
+    s <- gsub("\\\\", "\\\\textbackslash{}", s)
+    s <- gsub("([#$%&_{}])", "\\\\\\1", s, perl = TRUE)
+    s <- gsub("~", "\\\\textasciitilde{}", s, fixed = TRUE)
+    s <- gsub("\\^", "\\\\textasciicircum{}", s)
+    # Restaura sobrescritos comuns de forma segura em modo texto
+    s <- gsub(" (h^-1_FLAG)", "\\textsuperscript{-1}", s, fixed = TRUE)
+    s <- gsub(" (h^-n_FLAG)", "\\textsuperscript{-n}", s, fixed = TRUE)
+    s
+  }
+
+  rotulos <- gsub("_", " ", names(x), fixed = TRUE)
+  if (isTRUE(escape)) {
+    rotulos <- escapar_latex(rotulos)
+    caption_ok <- if (!is.null(caption)) escapar_latex(caption) else NULL
+    for (i in seq_along(x)) {
+      if (is.character(x[[i]]) || is.factor(x[[i]])) {
+        x[[i]] <- escapar_latex(x[[i]])
+      }
+    }
+  } else {
+    caption_ok <- caption
+  }
+
+  al <- if (!is.null(align) && length(align) == ncol(x)) {
+    ifelse(align %in% c("l", "c", "r"), align, "l")
+  } else {
+    ifelse(vapply(x, is.numeric, logical(1)), "r", "l")
+  }
+
+  # Em paisagem há espaço útil maior (~0.94 da altura da página A4 como largura)
+  fator_largura <- if (usar_landscape) 0.92 else 0.88
+  pesos <- vapply(seq_along(x), function(i) {
+    vals <- c(rotulos[i], as.character(x[[i]]))
+    vals <- vals[!is.na(vals)]
+    # Evita que strings gigantes ou fórmulas esmaguem as restantes colunas
+    n_max <- if (length(vals)) max(nchar(vals)) else 8L
+    sqrt(max(6, min(36, n_max)))
+  }, numeric(1))
+  larguras <- fator_largura * pesos / sum(pesos)
+
+  col_spec <- paste0(
+    "@{}",
+    paste0(
+      ifelse(al == "r", ">{\\raggedleft\\arraybackslash}",
+             ifelse(al == "c", ">{\\centering\\arraybackslash}",
+                    ">{\\raggedright\\arraybackslash}")),
+      "p{", formatC(larguras, format = "f", digits = 4, decimal.mark = "."),
+      if (usar_landscape) "\\linewidth}" else "\\textwidth}",
+      collapse = ""
+    ),
+    "@{}"
+  )
+
+  tab <- knitr::kable(
+    x,
+    format = "latex",
+    booktabs = TRUE,
+    longtable = TRUE,
+    digits = digits,
+    caption = caption_ok,
+    align = al,
+    col.names = rotulos,
+    linesep = "",
+    row.names = FALSE,
+    escape = FALSE,
+    ...
+  )
+
+  linhas <- strsplit(paste(tab, collapse = "\n"), "\n", fixed = TRUE)[[1L]]
+  inicio <- which(startsWith(trimws(linhas), "\\begin{longtable}"))
+  if (length(inicio) == 1L) {
+    linhas[inicio] <- paste0("\\begin{longtable}{", col_spec, "}")
+  }
+
+  # Garante repetição de cabeçalho em quebras de página sem duplicar se já existir
+  if (!any(grepl("\\\\endfirsthead", linhas))) {
+    topo <- which(trimws(linhas) == "\\toprule")
+    meio <- which(trimws(linhas) == "\\midrule")
+    if (length(topo) && length(meio) && topo[1L] < meio[1L]) {
+      h <- linhas[seq.int(topo[1L], meio[1L])]
+      linhas <- append(linhas, c("\\endfirsthead", h, "\\endhead"), after = meio[1L])
+    }
+  }
+
+  tamanho_fonte <- if (usar_landscape) "\\footnotesize" else "\\small"
+  corpo <- paste(c(
+    "\\begingroup",
+    tamanho_fonte,
+    "\\setlength{\\tabcolsep}{3pt}",
+    linhas,
+    "\\endgroup"
+  ), collapse = "\n")
+
+  if (usar_landscape) {
+    corpo <- paste(c("\\begin{landscape}", corpo, "\\end{landscape}"), collapse = "\n")
+  }
+
+  structure(corpo, format = "latex", class = "knitr_kable")
+}
+```
+
+```{r pacotes_dados, echo = FALSE}
+pacotes <- c("readxl", "tidyverse", "minpack.lm", "openxlsx", "knitr")
+ausentes <- pacotes[!vapply(pacotes, requireNamespace, logical(1), quietly=TRUE)]
+if (length(ausentes)) stop("Instale os pacotes: ", paste(ausentes, collapse=", "))
+suppressPackageStartupMessages({
+  library(readxl); library(tidyverse); library(minpack.lm)
+  library(openxlsx); library(knitr)
+})
+T_MAX <- 80
+arquivo_dados <- params$arquivo_dados
+aba_dados <- "MS_campo"
+if (!file.exists(arquivo_dados)) stop("Campo.xlsx n\u00e3o encontrado. Coloque-o na pasta do Rmd ou altere params$arquivo_dados no YAML.")
+
+dados <- read_excel(arquivo_dados, sheet=aba_dados)
+colunas <- c("CULTIVAR","PROCESS","REPETICAO","TEMPO","PESO","PERDA_ACUMULADA")
+if (!all(colunas %in% names(dados))) stop("Colunas esperadas: ", paste(colunas, collapse=", "))
+dados <- dados %>% select(all_of(colunas)) %>%
+  mutate(across(c(CULTIVAR, PROCESS, REPETICAO), ~trimws(as.character(.x))),
+         CULTIVAR_original=CULTIVAR,
+         CULTIVAR=case_when(
+           CULTIVAR=="Ruzizienses" ~ "Ruziziensis",
+           CULTIVAR=="Ypipor\u00e3" ~ "Ipypor\u00e3",
+           CULTIVAR=="780 J" ~ "780J",
+           TRUE ~ CULTIVAR),
+         TEMPO=as.numeric(TEMPO), PESO=as.numeric(PESO),
+         PERDA_ACUMULADA=as.numeric(PERDA_ACUMULADA))
+if (anyNA(dados) || any(!is.finite(dados$TEMPO)) || any(!is.finite(dados$PESO)) ||
+    any(!is.finite(dados$PERDA_ACUMULADA)))
+  stop("Dados ausentes ou n\u00e3o num\u00e9ricos; audite a base antes do ajuste.")
+if (any(dados$TEMPO < 0 | dados$TEMPO > T_MAX))
+  stop("H\u00e1 tempos fora de [0,80] h; revise o dom\u00ednio f\u00edsico adotado.")
+if (any(dados$TEMPO > 0 & dados$TEMPO < 1))
+  stop("Thompson foi restringido a [1,80] h para esta base; revise se houver tempos entre 0 e 1 h.")
+if (any(dados$PESO < 0)) stop("Peso liquido negativo: verifique os dados.")
+dados <- dados %>%
+  mutate(ID_SACO=paste(CULTIVAR, PROCESS, REPETICAO, sep="_")) %>%
+  arrange(ID_SACO,TEMPO)
+if (anyDuplicated(dados[c("ID_SACO","TEMPO")])) stop("H\u00e1 tempos duplicados no mesmo saco.")
+massa_inicial_sacos <- dados %>% filter(TEMPO==0) %>%
+  select(ID_SACO,CULTIVAR,PROCESS,REPETICAO,M0=PESO)
+if (nrow(massa_inicial_sacos)!=n_distinct(dados$ID_SACO) ||
+    anyDuplicated(massa_inicial_sacos$ID_SACO) ||
+    any(!is.finite(massa_inicial_sacos$M0) | massa_inicial_sacos$M0<=0))
+  stop("Cada ID_SACO deve possuir exatamente um peso liquido inicial positivo em TEMPO = 0.")
+dados <- dados %>% left_join(massa_inicial_sacos %>% select(ID_SACO,M0),by="ID_SACO") %>%
+  mutate(CML_calculada=M0-PESO,
+         Diferenca_CML=PERDA_ACUMULADA-CML_calculada)
+if (anyNA(dados$M0) || any(abs(dados$Diferenca_CML)>0.01))
+  stop("PERDA_ACUMULADA diverge de PESO(0) - PESO(t); confira os registros.")
+if (any(dados$PERDA_ACUMULADA < 0 | dados$PERDA_ACUMULADA > dados$M0))
+  stop("Ha observacoes fora do limite fisico individual [0,M0] g; confira os registros.")
+
+
+ms_inicial <- tribble(
+  ~CULTIVAR, ~PROCESS, ~AMOSTRA_MS, ~MS,
+  "Ruziziensis","0",1,20.13, "Ruziziensis","0",2,20.20, "Ruziziensis","0",3,19.27,
+  "Ruziziensis","1",1,13.27, "Ruziziensis","1",2,13.68, "Ruziziensis","1",3,13.78,
+  "Sabi\u00e1","0",1,14.45, "Sabi\u00e1","0",2,12.50, "Sabi\u00e1","0",3,11.92,
+  "Ipypor\u00e3","0",1,18.73, "Ipypor\u00e3","0",2,13.76, "Ipypor\u00e3","0",3,13.78,
+  "780J","0",1,19.88, "780J","0",2,17.91, "780J","0",3,19.93
+)
+ms_medida <- ms_inicial %>% group_by(CULTIVAR, PROCESS) %>%
+  summarise(n_amostras_fonte=n(), MS_media=mean(MS), MS_DP=sd(MS), .groups="drop") %>%
+  mutate(PROCESS_fonte=PROCESS, MS_compartilhada=FALSE)
+ms_compartilhada <- ms_medida %>% filter(CULTIVAR %in% c("Sabi\u00e1","Ipypor\u00e3","780J"), PROCESS=="0") %>%
+  mutate(PROCESS="1", MS_compartilhada=TRUE)
+ms_grupos <- bind_rows(ms_medida, ms_compartilhada) %>%
+  arrange(CULTIVAR,PROCESS)
+stopifnot(!anyDuplicated(ms_grupos[c("CULTIVAR","PROCESS")]))
+ms_sacos <- massa_inicial_sacos %>%
+  left_join(ms_grupos,by=c("CULTIVAR","PROCESS")) %>%
+  mutate(Mp=M0*(1-MS_media/100),
+         Mp_menor=M0*(1-pmin(100,MS_media+MS_DP)/100),
+         Mp_maior=M0*(1-pmax(0,MS_media-MS_DP)/100))
+if (anyNA(ms_sacos[c("MS_media","MS_DP","Mp","Mp_menor","Mp_maior")]) ||
+    any(ms_sacos$MS_media<=0 | ms_sacos$MS_media>=100 | ms_sacos$MS_DP<0) ||
+    any(ms_sacos$Mp<=0 | ms_sacos$Mp>ms_sacos$M0) ||
+    any(ms_sacos$Mp_menor<0 | ms_sacos$Mp_maior>ms_sacos$M0))
+  stop("MS inicial ausente ou invalida. Confira a grafia e a tabela ms_inicial.")
+dados <- dados %>% left_join(ms_sacos %>%
+  select(ID_SACO,MS_media,MS_DP,PROCESS_fonte,MS_compartilhada,Mp,Mp_menor,Mp_maior),
+  by="ID_SACO")
+stopifnot(!anyDuplicated(dados[c("ID_SACO","TEMPO")]),
+          !anyNA(dados[c("M0","Mp","Mp_menor","Mp_maior")]),
+          all(dados$Mp>0 & dados$Mp<=dados$M0))
+
+dados_ajuste <- filter(dados,TEMPO>0)
+lista_reps <- split(dados_ajuste,dados_ajuste$ID_SACO)
+if (!length(lista_reps)) stop("N\u00e3o h\u00e1 observa\u00e7\u00f5es em tempos positivos.")
+resumo_condicoes <- dados %>% group_by(ID_SACO,CULTIVAR,PROCESS,REPETICAO) %>%
+  summarise(n=n(), n_ajuste=sum(TEMPO>0), tempo_min_h=min(TEMPO), tempo_max_h=max(TEMPO),
+            M0=first(M0), perda_max_g=max(PERDA_ACUMULADA), Mp=first(Mp),
+            max_diferenca_CML=max(abs(Diferenca_CML)),
+            n_obs_acima_Mp=sum(PERDA_ACUMULADA>Mp),
+            excesso_max_Mp=max(0,max(PERDA_ACUMULADA)-Mp),
+            n_reducoes=sum(diff(PERDA_ACUMULADA)<0), .groups="drop")
+cat("Base:",nrow(dados),"observa\u00e7\u00f5es;",n_distinct(dados$ID_SACO),"sacos;",
+    length(unique(dados_ajuste$TEMPO)),"tempos positivos.\n")
+tabela_relatorio(ms_grupos, digits=3,
+  caption="MS inicial por cultivar e processamento; amostras compartilhadas nao representam novas observacoes.")
+tabela_relatorio(ms_sacos %>% select(ID_SACO,M0,MS_media,MS_DP,Mp,Mp_menor,Mp_maior),
+  digits=3, caption="Massa inicial liquida e amplitude externa de Newton por saco.")
+tabela_relatorio(resumo_condicoes, digits=2,
+  caption="Auditoria dos sacos: cobertura, perda m\u00e1xima, discrep\u00e2ncias em rela\u00e7\u00e3o \u00e0 \u00e1gua inicial estimada e redu\u00e7\u00f5es observadas.")
+```
+
+## Candidate nonlinear models
+
+$Y(t)$: cumulative mass loss (g); $t$: drying time (h); $M_{0,i}$: measured initial net forage mass (g) of bag $i$; $M_{p,i}=M_{0,i}(1-\overline{DM}_{ct}/100)$: externally fixed initial water mass (g). $G(t)=\exp[-b\exp(-kt)]$, $S(t)=1/[1+\exp(b-kt)]$, $S_i(t;L)=1/[1+\exp(2-4k_i(t-L))]$, and $N_H(t)=[H(t)-H(0)]/[1-H(0)]$.
+
+| Model | Equation | Free parameters |
+|:--|:--|--:|
+| Gompertz | $Y=aN_G(t)$ | 3 |
+| Henderson–Pabis | $Y=a[1-\exp(-kt)]$ | 2 |
+| Logistic | $Y=aN_S(t)$ | 3 |
+| Midilli | $Y=a[1-\exp(-kt^n)]+bt$ | 4 |
+| Modified Page | $Y=a[1-\exp(-(kt)^n)]$ | 3 |
+| Newton | $Y=M_{p,i}[1-\exp(-kt)]$ | 1 |
+| Page | $Y=a[1-\exp(-kt^n)]$ | 3 |
+| Thompson-type (Thompson) | $Y=a\ln(t/1\,\mathrm{h})+b[\ln(t/1\,\mathrm{h})]^2$, $t\geq1\,\mathrm{h}$ | 2 |
+| Two terms | $Y=A_{\mathrm{total}}[p(1-e^{-k_1t})+(1-p)(1-e^{-k_2t})]$ | 4 |
+| Two-compartment logistic | $Y=A_{\mathrm{total}}[pN_{S_1}(t)+(1-p)N_{S_2}(t)]$ | 5 |
+| Two-compartment logistic (L = 0) | $Y=A_{\mathrm{total}}[pN_{S_1}(t)+(1-p)N_{S_2}(t)]$, $L=0$ | 4 |
+| Two-term exponential | $Y=a[f(1-e^{-k_1t})+(1-f)(1-e^{-k_2t})]$, $k_2=fk_1$ | 3 |
+
+```{r funcoes_modelos}
+nomes_modelos <- c(
+  Dois_Termos="Two terms", Exp_Dois_Termos="Two-term exponential",
+  Gompertz="Gompertz", Henderson_Pabis="Henderson\u2013Pabis",
+  Logistico="Logistic", Logistico_Bicompartimental="Two-compartment logistic",
+  Logistico_Bicompartimental_L0="Two-compartment logistic (L = 0)",
+  Midilli="Midilli", Newton="Newton", Page="Page",
+  Page_Modificado="Modified Page", Thompson="Thompson")
+modelos <- names(nomes_modelos)
+acum_exp <- function(x) -expm1(-x)
+gompertz_norm <- function(t,b,k) exp(-b*exp(-k*t)) * acum_exp(b*acum_exp(k*t))/acum_exp(b)
+logistico_norm <- function(t,z0,vel) plogis(z0+vel*t)*acum_exp(vel*t)
+pred_modelo <- function(nome, t, co) {
+  with(as.list(co), switch(nome,
+    Dois_Termos=A_total*(p*acum_exp(k1*t)+(1-p)*acum_exp(k2*t)),
+    Exp_Dois_Termos=a*(f*acum_exp(k1*t)+(1-f)*acum_exp(k2*t)),
+    Gompertz=a*gompertz_norm(t,b,k),
+    Henderson_Pabis=a*acum_exp(k*t),
+    Logistico=a*logistico_norm(t,-b,k),
+    Logistico_Bicompartimental=A_total*(p*logistico_norm(t,-2-4*k1*L,4*k1)+
+                                      (1-p)*logistico_norm(t,-2-4*k2*L,4*k2)),
+    Logistico_Bicompartimental_L0=A_total*(p*logistico_norm(t,-2,4*k1)+
+                                        (1-p)*logistico_norm(t,-2,4*k2)),
+    Midilli=a*acum_exp(k*t^n)+b*t,
+    Newton=a*acum_exp(k*t),
+    Page=a*acum_exp(k*t^n),
+    Page_Modificado=a*acum_exp((k*t)^n),
+    Thompson=a*log(t)+b*log(t)^2,
+    stop("Modelo desconhecido: ",nome)))
+}
+
+coeficientes <- function(nome, theta, Mp, M0) {
+  u <- as.list(theta)
+  comp <- function(A,p,k1,k2,L=NULL) {
+    if (k1<k2) { aux<-k1; k1<-k2; k2<-aux; p<-1-p }
+    c(A_total=A,p=p,k1=k1,k2=k2,L=L)
+  }
+  with(u, switch(nome,
+    Dois_Termos=comp(M0*A,p,exp(lk1),exp(lk2)),
+    Exp_Dois_Termos=c(a=M0*A,f=f,k1=exp(lk),k2=f*exp(lk)),
+    Gompertz=c(a=M0*A,b=b,k=exp(lk)),
+    Henderson_Pabis=c(a=M0*A,k=exp(lk)),
+    Logistico=c(a=M0*A,b=b,k=exp(lk)),
+    Logistico_Bicompartimental=comp(M0*A,p,exp(lk1),exp(lk2),L),
+    Logistico_Bicompartimental_L0=comp(M0*A,p,exp(lk1),exp(lk2),L=0),
+    Midilli={
+      a<-M0*A; k<-exp(lk)
+      bmin<-if(n>1) 0 else -a*k*n*T_MAX^(n-1)*exp(-k*T_MAX^n)
+      bmax<-(M0-a*acum_exp(k*T_MAX^n))/T_MAX
+      c(a=a,k=k,n=n,b=bmin+q*(bmax-bmin))
+    },
+    Newton=c(a=Mp,k=exp(lk)),
+    Page=c(a=M0*A,k=exp(lk),n=n),
+    Page_Modificado=c(a=M0*A,k=exp(lk/n),n=n),
+    Thompson={
+      Y80<-M0*A
+      c(a=Y80*q/log(T_MAX),b=Y80*(1-q)/log(T_MAX)^2)
+    },
+    stop("Modelo desconhecido: ",nome)))
+}
+LKR <- log(1e-7); UKR <- log(3)
+sp <- function(lower,upper,inicios) list(lower=lower,upper=upper,inicios=inicios)
+grid <- function(...) as.matrix(expand.grid(...,KEEP.OUT.ATTRS=FALSE))
+especificacoes <- list(
+  Dois_Termos=sp(c(A=0,p=.001,lk1=LKR,lk2=LKR),c(A=1,p=.999,lk1=UKR,lk2=UKR),
+                grid(A=.85,p=c(.25,.65,.9),lk1=log(c(.08,.5)),lk2=log(c(.008,.035)))),
+  Exp_Dois_Termos=sp(c(A=0,f=.001,lk=LKR),c(A=1,f=.999,lk=UKR),
+                    grid(A=.85,f=c(.1,.35,.7,.9),lk=log(c(.03,.12,.5)))),
+  Gompertz=sp(c(A=0,b=.001,lk=LKR),c(A=1,b=15,lk=UKR),
+              grid(A=.85,b=c(.01,.5,2,6),lk=log(c(.015,.07,.3)))),
+  Henderson_Pabis=sp(c(A=0,lk=LKR),c(A=1,lk=UKR),
+                      grid(A=c(.75,.95),lk=log(c(.015,.07,.3)))),
+  Logistico=sp(c(A=0,b=-15,lk=LKR),c(A=1,b=15,lk=UKR),
+               grid(A=.85,b=c(-6,-1,1,6),lk=log(c(.015,.07,.3)))),
+  Logistico_Bicompartimental=sp(c(A=0,p=.001,lk1=LKR,lk2=LKR,L=0),
+    c(A=1,p=.999,lk1=UKR,lk2=UKR,L=T_MAX),
+    grid(A=.85,p=c(.25,.7),lk1=log(c(.05,.2)),lk2=log(c(.005,.025)),L=c(0,12,30))),
+  Logistico_Bicompartimental_L0=sp(c(A=0,p=.001,lk1=LKR,lk2=LKR),
+    c(A=1,p=.999,lk1=UKR,lk2=UKR),
+    grid(A=.85,p=c(.25,.7),lk1=log(c(.05,.2)),lk2=log(c(.005,.025)))),
+  Midilli=sp(c(A=0,lk=LKR,n=.1,q=0),c(A=1,lk=UKR,n=3,q=1),
+              grid(A=c(.7,.92),lk=log(c(.015,.12)),n=c(.4,.8,1.3),q=c(.05,.6))),
+  Newton=sp(c(lk=LKR),c(lk=UKR),grid(lk=log(c(.008,.04,.15,.6)))),
+  Page=sp(c(A=0,lk=LKR,n=.1),c(A=1,lk=UKR,n=3),
+           grid(A=.85,lk=log(c(.015,.08,.3)),n=c(.35,.75,1.1,1.7))),
+  Thompson=sp(c(A=0,q=0),c(A=1,q=2),grid(A=c(.7,.9),q=c(.3,1,1.8)))
+)
+especificacoes$Page_Modificado <- especificacoes$Page
+stopifnot(setequal(modelos,names(especificacoes)),length(modelos)==12L,
+          length(especificacoes$Logistico_Bicompartimental$lower)==5L,
+          length(especificacoes$Logistico_Bicompartimental_L0$lower)==4L)
+theta_teste <- c(A=.8,p=.45,lk1=log(.20),lk2=log(.02))
+M0_teste <- first(ms_sacos$M0)
+Mp_teste <- first(ms_sacos$Mp)
+co_teste_livre <- coeficientes("Logistico_Bicompartimental",c(theta_teste,L=0),Mp_teste,M0_teste)
+co_teste_L0 <- coeficientes("Logistico_Bicompartimental_L0",theta_teste,Mp_teste,M0_teste)
+tt_teste <- seq(0,T_MAX,length.out=1001)
+stopifnot(identical(co_teste_livre,co_teste_L0),unname(co_teste_L0["L"])==0,
+          max(abs(pred_modelo("Logistico_Bicompartimental",tt_teste,co_teste_livre)-
+                  pred_modelo("Logistico_Bicompartimental_L0",tt_teste,co_teste_L0)))<1e-9)
+
+fisica <- function(nome, co, M0) {
+  tt <- seq(if(nome=="Thompson") 1 else 0,T_MAX,length.out=1001)
+  yy <- pred_modelo(nome,tt,co)
+  if(any(!is.finite(yy))) return(FALSE)
+  min(yy)>=-1e-5 && max(yy)<=M0+1e-5 &&
+    all(diff(yy)>=-1e-5) && (nome=="Thompson" || abs(yy[1])<=1e-5)
+}
+fronteira <- function(theta,s) {
+  tol <- 1e-5*pmax(1,abs(s$upper-s$lower))
+  abs(theta-s$lower)<=tol | abs(theta-s$upper)<=tol
+}
+jacob <- function(fun,x,s) {
+  res <- vapply(seq_along(x),function(j){
+    h<-1e-5*max(1,abs(x[j]))
+    lo<-max(s$lower[j],x[j]-h); hi<-min(s$upper[j],x[j]+h)
+    a<-b<-x; a[j]<-lo; b[j]<-hi
+    as.numeric((fun(b)-fun(a))/(hi-lo))
+  }, numeric(length(fun(x))))
+  matrix(res,nrow=length(fun(x)),dimnames=list(names(fun(x)),names(x)))
+}
+controle <- nls.lm.control(maxiter=500,maxfev=5000,ftol=1e-10,ptol=1e-10)
+ajustar_um_modelo <- function(nome,d,Mp=first(d$Mp),inicio_adicional=NULL) {
+  M0 <- first(d$M0)
+  stopifnot(length(M0)==1L,is.finite(M0),M0>0,all(d$M0==M0),
+            length(Mp)==1L,is.finite(Mp),Mp>=0,Mp<=M0)
+  s <- especificacoes[[nome]]
+  if(!is.null(inicio_adicional)) {
+    stopifnot(setequal(names(inicio_adicional),names(s$lower)))
+    ii<-as.numeric(inicio_adicional[names(s$lower)])
+    stopifnot(all(is.finite(ii)),all(ii>=s$lower-1e-10),all(ii<=s$upper+1e-10))
+    ii<-pmin(s$upper,pmax(s$lower,ii))
+    s$inicios<-rbind(s$inicios,setNames(ii,names(s$lower)))
+  }
+  if(nrow(d)<=length(s$lower)+1)
+    return(list(ok=FALSE,motivo="Poucas observa\u00e7\u00f5es",n_inicios=0L,n_convergentes=0L))
+  fun <- function(theta) {
+    co<-coeficientes(nome,theta,Mp,M0)
+    (pred_modelo(nome,d$TEMPO,co)-d$PERDA_ACUMULADA)/M0
+  }
+  melhor<-NULL; melhor_sse<-Inf; nc<-0L; mensagens<-character()
+  for(i in seq_len(nrow(s$inicios))) {
+    ini<-setNames(as.numeric(s$inicios[i,]),colnames(s$inicios))
+    fit<-tryCatch(suppressWarnings(nls.lm(par=ini,fn=fun,lower=s$lower,
+                                         upper=s$upper,control=controle)),
+                  error=function(e) e)
+    if(inherits(fit,"error")) {mensagens<-c(mensagens,conditionMessage(fit)); next}
+    if(!(fit$info %in% 1:4)) {mensagens<-c(mensagens,as.character(fit$message)); next}
+    theta<-setNames(as.numeric(fit$par),names(s$lower))
+    co<-coeficientes(nome,theta,Mp,M0)
+    sse<-sum(fun(theta)^2)
+    if(!is.finite(sse) || !all(is.finite(co))) next
+    nc<-nc+1L
+    if(!fisica(nome,co,M0)) {mensagens<-c(mensagens,"Curva fora do dom\u00ednio f\u00edsico"); next}
+    if(sse<melhor_sse) {melhor_sse<-sse; melhor<-list(theta=theta,info=fit$info)}
+  }
+  if(is.null(melhor)) return(list(ok=FALSE,motivo=paste(c("Sem solu\u00e7\u00e3o convergente/admiss\u00edvel",
+      head(unique(mensagens),3)),collapse="; "),n_inicios=nrow(s$inicios),n_convergentes=nc))
+  list(ok=TRUE,motivo="OK",theta=melhor$theta,info=melhor$info,Mp=Mp,M0=M0,
+       n_inicios=nrow(s$inicios),n_convergentes=nc)
+}
+
+ajustes_por_rep <- purrr::map(lista_reps,function(d) {
+  demais <- setdiff(modelos,c("Page_Modificado","Logistico_Bicompartimental",
+                              "Logistico_Bicompartimental_L0"))
+  fits<-setNames(lapply(demais,ajustar_um_modelo,d=d),demais)
+  fits$Logistico_Bicompartimental_L0<-ajustar_um_modelo("Logistico_Bicompartimental_L0",d)
+  seed_livre<-if(fits$Logistico_Bicompartimental_L0$ok)
+    c(fits$Logistico_Bicompartimental_L0$theta,L=0) else NULL
+  fits$Logistico_Bicompartimental<-ajustar_um_modelo("Logistico_Bicompartimental",d,
+                                                   inicio_adicional=seed_livre)
+  fits$Page_Modificado<-fits$Page
+  if(fits$Page_Modificado$ok) fits$Page_Modificado$motivo<-"Reparametriza\u00e7\u00e3o exata de Page"
+  fits[modelos]
+})
+status_ajustes <- imap_dfr(ajustes_por_rep,function(li,id)
+  imap_dfr(li,function(f,m) tibble(ID_SACO=as.character(id),Modelo=as.character(m),
+    Convergiu=f$ok,N_inicios=f$n_inicios,N_convergentes=f$n_convergentes,
+    Codigo_LM=if(f$ok) f$info else NA_integer_,Motivo=f$motivo)))
+resumo_convergencia <- status_ajustes %>% group_by(Modelo) %>%
+  summarise(n_sacos=n(),n_ajustes=sum(Convergiu),convergencia_pct=100*mean(Convergiu),
+            .groups="drop") %>% mutate(Modelo_nome=unname(nomes_modelos[Modelo]))
+tabela_relatorio(resumo_convergencia %>% select(Modelo=Modelo_nome,n_sacos,n_ajustes,convergencia_pct),
+             digits=1,caption="Cobertura: solu\u00e7\u00f5es convergentes e fisicamente admiss\u00edveis por modelo.")
+if(!any(status_ajustes$Convergiu)) stop("Nenhum modelo convergiu; consulte a auditoria.")
+```
+
+```{r extracao}
+media <- function(x) if(any(is.finite(x))) mean(x[is.finite(x)]) else NA_real_
+dp <- function(x) if(sum(is.finite(x))>1) sd(x[is.finite(x)]) else NA_real_
+mediana <- function(x) if(any(is.finite(x))) median(x[is.finite(x)]) else NA_real_
+minimo <- function(x) if(any(is.finite(x))) min(x[is.finite(x)]) else NA_real_
+maximo <- function(x) if(any(is.finite(x))) max(x[is.finite(x)]) else NA_real_
+cor_segura <- function(x,y,method="pearson") {
+  if(length(x)<3 || !is.finite(sd(x)) || !is.finite(sd(y)) || sd(x)==0 || sd(y)==0) return(NA_real_)
+  suppressWarnings(cor(x,y,method=method))
+}
+shapiro_seguro <- function(x) {
+  if(length(x)<3 || length(x)>5000 || !is.finite(sd(x)) || sd(x)==0)
+    return(c(W=NA_real_,p=NA_real_))
+  tryCatch({z<-shapiro.test(x); c(W=unname(z$statistic),p=z$p.value)},
+           error=function(e)c(W=NA_real_,p=NA_real_))
+}
+extrair_ajuste <- function(nome,f,d,id) {
+  if(!f$ok) return(NULL)
+  theta<-f$theta; s<-especificacoes[[nome]]
+  cof<-coeficientes(nome,theta,f$Mp,f$M0)
+  pp<-pred_modelo(nome,d$TEMPO,cof)
+  res<-d$PERDA_ACUMULADA-pp; nobs<-length(res); p_livres<-length(theta)
+  SSE<-sum(res^2); SST<-sum((d$PERDA_ACUMULADA-mean(d$PERDA_ACUMULADA))^2)
+  fronteiras<-fronteira(theta,s)
+  J<-jacob(function(x) pred_modelo(nome,d$TEMPO,coeficientes(nome,x,f$Mp,f$M0)),theta,s)
+  sj<-tryCatch(svd(J),error=function(e)NULL)
+  cond<-if(is.null(sj) || min(sj$d)<=0) Inf else max(sj$d)/min(sj$d)
+  posto<-if(is.null(sj)) NA_integer_ else sum(sj$d>max(sj$d)*1e-8)
+  taxas_parecidas<-all(c("k1","k2") %in% names(cof)) &&
+    abs(log(cof[["k1"]]/cof[["k2"]]))<1e-3
+  ep<-setNames(rep(NA_real_,length(cof)),names(cof))
+  motivo_ep<-"EP local calculado"
+  if(any(fronteiras)) motivo_ep<-"Solu\u00e7\u00e3o em fronteira"
+  else if(is.null(sj) || !is.finite(cond) || cond>1e8 || posto<p_livres)
+    motivo_ep<-"Jacobiana singular/mal condicionada"
+  else if(taxas_parecidas) motivo_ep<-"Taxas praticamente indistingu\u00edveis"
+  else {
+    covtheta<-SSE/(nobs-p_livres)*sj$v %*%
+      diag(1/sj$d^2,nrow=p_livres,ncol=p_livres) %*% t(sj$v)
+    D<-jacob(function(x) coeficientes(nome,x,f$Mp,f$M0),theta,s)
+    vv<-diag(D %*% covtheta %*% t(D))
+    ep[]<-sqrt(pmax(vv,0))
+    ep[!is.finite(ep)]<-NA_real_
+  }
+  natureza<-setNames(rep("Estimado",length(cof)),names(cof))
+  if(nome=="Newton") {natureza["a"]<-"Fixo por MS inicial"; ep["a"]<-NA_real_}
+  if(nome=="Logistico_Bicompartimental_L0") {natureza["L"]<-"Fixo em zero"; ep["L"]<-NA_real_}
+  if(nome=="Exp_Dois_Termos") natureza["k2"]<-"Derivado: f \u00d7 k1"
+  if(nome=="Page_Modificado") natureza[]<-"Reparametrizado de Page"
+  st<-shapiro_seguro(res)
+  ll<-if(SSE>0) -nobs/2*(log(2*pi)+1+log(SSE/nobs)) else NA_real_
+  pred<-tibble(ID_SACO=id, CULTIVAR=d$CULTIVAR,PROCESS=d$PROCESS,
+    REPETICAO=d$REPETICAO,TEMPO=d$TEMPO,Modelo=nome,
+    Modelo_nome=unname(nomes_modelos[nome]),Observado=d$PERDA_ACUMULADA,
+    Predito=pp,Residuo=res,Mp=f$Mp,M0=f$M0)
+  met<-tibble(ID_SACO=id,Modelo=nome,Modelo_nome=unname(nomes_modelos[nome]),
+    n=nobs,p_livres=p_livres,SSE=SSE,
+    AIC=-2*ll+2*(p_livres+1),BIC=-2*ll+log(nobs)*(p_livres+1),
+    R2=if(SST>0) 1-SSE/SST else NA_real_,
+    R2ajust=if(SST>0) 1-(SSE/(nobs-p_livres))/(SST/(nobs-1)) else NA_real_,
+    RMSE=sqrt(mean(res^2)),MAE=mean(abs(res)),Vies=mean(res),
+    RSE=sqrt(SSE/(nobs-p_livres)),Shapiro_W=unname(st["W"]),Shapiro_p=unname(st["p"]),
+    Lag1=cor_segura(head(res,-1),tail(res,-1)),
+    DW=if(SSE>0) sum(diff(res)^2)/SSE else NA_real_,
+    Spearman_abs_res_pred=cor_segura(abs(res),pp,"spearman"),
+    Predito_80=pred_modelo(nome,T_MAX,cof),Mp=f$Mp,M0=f$M0,
+    Excesso_predito_Mp=max(0,pred_modelo(nome,T_MAX,cof)-f$Mp),
+    Tem_fronteira=any(fronteiras),Cond_J=cond,Posto_J=posto,
+    Taxas_parecidas=taxas_parecidas,Motivo_EP=motivo_ep)
+  param<-tibble(ID_SACO=id,Modelo=nome,Parametro=names(cof),Estimativa=as.numeric(cof),
+    EP=as.numeric(ep[names(cof)]),Natureza=as.character(natureza[names(cof)]),
+    Motivo_EP=ifelse(natureza %in% c("Fixo por MS inicial","Fixo em zero"),"N\u00e3o estimado",motivo_ep))
+  lim<-tibble(ID_SACO=id,Modelo=nome,Coordenada=names(theta),
+              Valor=as.numeric(theta),Inferior=as.numeric(s$lower),Superior=as.numeric(s$upper),
+              Na_fronteira=as.logical(fronteiras))
+  list(pred=pred,met=met,param=param,lim=lim)
+}
+extraidos <- imap(ajustes_por_rep,function(li,id)
+  imap(li,function(f,m) extrair_ajuste(m,f,lista_reps[[id]],as.character(id))))
+extrair_todos <- function(chave) bind_rows(lapply(extraidos,function(li)
+  bind_rows(lapply(li,function(x) if(is.null(x)) NULL else x[[chave]]))))
+predicoes_todas <- extrair_todos("pred")
+metricas_por_ajuste <- extrair_todos("met")
+parametros_detalhados <- extrair_todos("param") %>%
+  mutate(Modelo=as.character(Modelo),Parametro=as.character(Parametro))
+limites_detalhados <- extrair_todos("lim")
+stopifnot(!anyDuplicated(parametros_detalhados[c("ID_SACO","Modelo","Parametro")]),
+          !anyDuplicated(predicoes_todas[c("ID_SACO","Modelo","TEMPO")]),
+          all(predicoes_todas$Predito>=-1e-5 &
+              predicoes_todas$Predito<=predicoes_todas$M0+1e-5),
+          all(metricas_por_ajuste$Predito_80>=-1e-5 &
+              metricas_por_ajuste$Predito_80<=metricas_por_ajuste$M0+1e-5))
+L_fixo_audit <- parametros_detalhados %>%
+  filter(Modelo=="Logistico_Bicompartimental_L0",Parametro=="L")
+stopifnot(all(L_fixo_audit$Estimativa==0),all(is.na(L_fixo_audit$EP)),
+          all(L_fixo_audit$Natureza=="Fixo em zero"),
+          !any(limites_detalhados$Modelo=="Logistico_Bicompartimental_L0" &
+                 limites_detalhados$Coordenada=="L"))
+
+sacos_comuns <- metricas_por_ajuste %>% filter(is.finite(AIC)) %>%
+  group_by(ID_SACO) %>% summarise(n_modelos=n_distinct(Modelo),.groups="drop") %>%
+  filter(n_modelos==length(modelos)) %>% pull(ID_SACO)
+metricas_comuns <- filter(metricas_por_ajuste,ID_SACO %in% sacos_comuns)
+predicoes_comuns <- filter(predicoes_todas,ID_SACO %in% sacos_comuns)
+predicoes_observadas <- if(length(sacos_comuns)) predicoes_comuns else predicoes_todas
+metricas_diagnostico <- if(length(sacos_comuns)) metricas_comuns else metricas_por_ajuste
+rotulo_amostra <- if(length(sacos_comuns)) paste(length(sacos_comuns),"sacos comuns aos",length(modelos),"modelos") else
+  "ajustes admiss\u00edveis dispon\u00edveis (cobertura vari\u00e1vel; compara\u00e7\u00e3o n\u00e3o pareada)"
+cat("Sacos completos para compara\u00e7\u00e3o:",length(sacos_comuns),"de",length(lista_reps),".\n")
+if(!length(sacos_comuns)) cat("N\u00e3o h\u00e1 ranking conjunto; as tabelas descritivas usam os ajustes dispon\u00edveis.\n")
+
+resumir_metricas <- function(x) x %>% group_by(Modelo) %>%
+  summarise(n_condicoes=n(),AIC_media=media(AIC),AIC_DP=dp(AIC),
+    BIC_media=media(BIC),BIC_DP=dp(BIC),R2_medio=media(R2),
+    R2ajust_medio=media(R2ajust),R2ajust_DP=dp(R2ajust),
+    RMSE_medio=media(RMSE),RMSE_DP=dp(RMSE),MAE_medio=media(MAE),
+    Vies_medio=media(Vies),RSE_medio=media(RSE),
+    Shapiro_n=sum(is.finite(Shapiro_p)),Shapiro_W_media=media(Shapiro_W),
+    Shapiro_W_DP=dp(Shapiro_W),Shapiro_p_ge_005_pct=100*media(as.numeric(Shapiro_p>=.05)),
+    .groups="drop")
+tabela_3_todos <- tibble(Modelo=modelos) %>%
+  left_join(resumir_metricas(metricas_por_ajuste),by="Modelo") %>%
+  mutate(Modelo_nome=unname(nomes_modelos[Modelo]),n_condicoes=coalesce(n_condicoes,0L))
+tabela_3 <- tibble(Modelo=modelos) %>%
+  left_join(resumir_metricas(metricas_diagnostico),by="Modelo") %>%
+  left_join(resumo_convergencia %>% select(Modelo,n_ajustes,n_sacos),by="Modelo") %>%
+  mutate(Modelo_nome=unname(nomes_modelos[Modelo]),n_condicoes=coalesce(n_condicoes,0L),
+    Shapiro_n=coalesce(Shapiro_n,0L),
+    Delta_AIC_media=if(length(sacos_comuns)) AIC_media-min(AIC_media,na.rm=TRUE) else NA_real_) %>%
+  arrange(if(length(sacos_comuns)) AIC_media else match(Modelo,modelos))
+fmt <- function(m,s,d=2) ifelse(is.finite(m),ifelse(is.finite(s),
+  paste0(formatC(m,digits=d,format="f")," \u00b1 ",formatC(s,digits=d,format="f")),
+  formatC(m,digits=d,format="f")),"\u2014")
+tabela_3_exibicao <- tabela_3 %>% transmute(
+  Modelo=Modelo_nome, "n admiss\u00edveis/total"=paste0(n_ajustes,"/",n_sacos),
+  `n comparados`=n_condicoes, "AIC (m\u00e9dia \u00b1 DP)"=fmt(AIC_media,AIC_DP),
+  "\u0394 AIC"=round(Delta_AIC_media,2), "R\u00b2aj (m\u00e9dia \u00b1 DP)"=fmt(R2ajust_medio,R2ajust_DP,4),
+  "RMSE (g; m\u00e9dia \u00b1 DP)"=fmt(RMSE_medio,RMSE_DP),
+  "Shapiro W (m\u00e9dia \u00b1 DP)"=fmt(Shapiro_W_media,Shapiro_W_DP,3),
+  `n Shapiro`=Shapiro_n, "Shapiro p \u2265 0,05 (%)"=round(Shapiro_p_ge_005_pct,1))
+```
+
+```{r tabela3}
+tabela_relatorio(tabela_3_exibicao,caption=paste("Tabela 3. Desempenho por modelo \u2014",rotulo_amostra,
+  ". \u0394 AIC = diferen\u00e7a frente ao menor AIC m\u00e9dio na compara\u00e7\u00e3o pareada."),
+  align=c("l",rep("r",ncol(tabela_3_exibicao)-1)))
+```
+
+```{r tabela_parametros}
+mapa_parametros <- tribble(
+  ~Modelo,~Parametro,~Interpretacao,~Unidade,
+  "Dois_Termos","A_total","Amplitude assint\u00f3tica total","g",
+  "Dois_Termos","p","Fra\u00e7\u00e3o do componente mais r\u00e1pido","adimensional",
+  "Dois_Termos","k1","Taxa do componente mais r\u00e1pido","h\u207b\u00b9",
+  "Dois_Termos","k2","Taxa do componente mais lento","h\u207b\u00b9",
+  "Exp_Dois_Termos","a","Amplitude assint\u00f3tica","g",
+  "Exp_Dois_Termos","f","Fra\u00e7\u00e3o do componente mais r\u00e1pido; k2/k1","adimensional",
+  "Exp_Dois_Termos","k1","Taxa livre do componente mais r\u00e1pido","h\u207b\u00b9",
+  "Exp_Dois_Termos","k2","Taxa derivada de f \u00d7 k1","h\u207b\u00b9",
+  "Gompertz","a","Amplitude assint\u00f3tica","g",
+  "Gompertz","b","Par\u00e2metro de forma/posi\u00e7\u00e3o","adimensional",
+  "Gompertz","k","Constante de velocidade","h\u207b\u00b9",
+  "Henderson_Pabis","a","Amplitude assint\u00f3tica estimada","g",
+  "Henderson_Pabis","k","Constante de velocidade","h\u207b\u00b9",
+  "Logistico","a","Amplitude assint\u00f3tica","g",
+  "Logistico","b","Par\u00e2metro de posi\u00e7\u00e3o","adimensional",
+  "Logistico","k","Constante de velocidade","h\u207b\u00b9",
+  "Logistico_Bicompartimental","A_total","Amplitude assint\u00f3tica total","g",
+  "Logistico_Bicompartimental","p","Fra\u00e7\u00e3o do componente mais r\u00e1pido","adimensional",
+  "Logistico_Bicompartimental","k1","Taxa do componente mais r\u00e1pido","h\u207b\u00b9",
+  "Logistico_Bicompartimental","k2","Taxa do componente mais lento","h\u207b\u00b9",
+  "Logistico_Bicompartimental","L","Deslocamento comum dos componentes (estimado)","h",
+  "Logistico_Bicompartimental_L0","A_total","Amplitude assint\u00f3tica total","g",
+  "Logistico_Bicompartimental_L0","p","Fra\u00e7\u00e3o do componente mais r\u00e1pido","adimensional",
+  "Logistico_Bicompartimental_L0","k1","Taxa do componente mais r\u00e1pido","h\u207b\u00b9",
+  "Logistico_Bicompartimental_L0","k2","Taxa do componente mais lento","h\u207b\u00b9",
+  "Logistico_Bicompartimental_L0","L","Deslocamento fixado em 0; n\u00e3o estimado","h",
+  "Midilli","a","Amplitude do termo exponencial (n\u00e3o ass\u00edntota total)","g",
+  "Midilli","k","Constante do termo exponencial","h\u207b\u207f",
+  "Midilli","n","Expoente emp\u00edrico","adimensional",
+  "Midilli","b","Coeficiente linear da perda acumulada","g h\u207b\u00b9",
+  "Newton","a","Amplitude externa Mp por saco (n\u00e3o estimada pela curva)","g",
+  "Newton","k","Constante de velocidade","h\u207b\u00b9",
+  "Page","a","Amplitude assint\u00f3tica","g",
+  "Page","k","Constante do termo exponencial","h\u207b\u207f",
+  "Page","n","Expoente emp\u00edrico","adimensional",
+  "Page_Modificado","a","Amplitude assint\u00f3tica","g",
+  "Page_Modificado","k","Constante de velocidade (k_Page^(1/n))","h\u207b\u00b9",
+  "Page_Modificado","n","Expoente emp\u00edrico","adimensional",
+  "Thompson","a","Coeficiente de ln(t/1 h)","g",
+  "Thompson","b","Coeficiente de [ln(t/1 h)]\u00b2","g") %>%
+  mutate(across(c(Modelo,Parametro),as.character))
+stopifnot(!anyDuplicated(mapa_parametros[c("Modelo","Parametro")]))
+sem_mapa <- anti_join(distinct(parametros_detalhados,Modelo,Parametro),mapa_parametros,
+                      by=c("Modelo","Parametro"))
+if(nrow(sem_mapa)>0) stop("Coeficientes sem mapeamento: ",paste(sem_mapa$Modelo,sem_mapa$Parametro,collapse="; "))
+parametros_detalhados <- left_join(parametros_detalhados,mapa_parametros,by=c("Modelo","Parametro"))
+stopifnot(nrow(mapa_parametros)==40L)
+resumo_param <- parametros_detalhados %>% group_by(Modelo,Parametro,Natureza) %>%
+  summarise(n_ajustes=n(),n_estimativas=sum(is.finite(Estimativa)),
+    Media=media(Estimativa),DP=dp(Estimativa),
+    Mediana=mediana(Estimativa),Minimo=minimo(Estimativa),Maximo=maximo(Estimativa),
+    EP_local_medio=media(EP),n_EP=sum(is.finite(EP)),.groups="drop") %>%
+  mutate(EP_media_bruto=DP/sqrt(pmax(n_estimativas,1L)),
+         IC_disponivel=n_estimativas>=2L & !Natureza %in% c("Fixo por MS inicial","Fixo em zero") &
+                       is.finite(Media) & is.finite(DP) & DP>0 &
+                       is.finite(EP_media_bruto) & EP_media_bruto>0,
+         EP_media=if_else(IC_disponivel,EP_media_bruto,NA_real_),
+         gl_t=if_else(IC_disponivel,n_estimativas-1L,NA_integer_),
+         Margem_IC=qt(0.975,df=gl_t)*EP_media,
+         IC95_inf=Media-Margem_IC,IC95_sup=Media+Margem_IC,
+         t_media=Media/EP_media,
+         p_nominal=2*pt(-abs(t_media),df=gl_t),
+         Significancia=case_when(
+           !is.finite(p_nominal) ~ NA_character_,
+           p_nominal<0.001 ~ "***",
+           p_nominal<0.01 ~ "**",
+           p_nominal<0.05 ~ "*",
+           TRUE ~ "ns"),
+         Status_teste=case_when(
+           Natureza=="Fixo por MS inicial" ~ "N\u00e3o se aplica: amplitude externa fixa",
+           Natureza=="Fixo em zero" ~ "N\u00e3o se aplica: L fixado em zero",
+           n_estimativas<2L ~ "Menos de duas estimativas finitas",
+           !is.finite(Media) | !is.finite(DP) ~ "M\u00e9dia ou DP n\u00e3o finito",
+           DP==0 ~ "Vari\u00e2ncia entre sacos nula",
+           !is.finite(EP_media_bruto) | EP_media_bruto<=0 ~ "EP da m\u00e9dia n\u00e3o finito ou nulo",
+           !is.finite(p_nominal) ~ "Teste indispon\u00edvel",
+           TRUE ~ "Teste t nominal (bilateral)")) %>%
+  select(-EP_media_bruto)
+stopifnot(all(resumo_param$p_nominal[is.finite(resumo_param$p_nominal)]>=0 &
+              resumo_param$p_nominal[is.finite(resumo_param$p_nominal)]<=1),
+          all(is.na(resumo_param$p_nominal[!resumo_param$IC_disponivel])))
+complexidade_modelos <- tibble(
+  Modelo=modelos,
+  p_livres=as.integer(vapply(especificacoes[modelos],function(s) length(s$lower),integer(1))))
+contagem_ajustes <- metricas_por_ajuste %>% distinct(Modelo,p_livres)
+stopifnot(nrow(anti_join(contagem_ajustes,complexidade_modelos,
+                       by=c("Modelo","p_livres")))==0)
+resumo_rse_t4 <- metricas_por_ajuste %>% group_by(Modelo) %>%
+  summarise(RSE_media=media(RSE),RSE_DP=dp(RSE),
+            n_RSE=sum(is.finite(RSE)),.groups="drop")
+
+tabela_parametros <- mapa_parametros %>%
+  mutate(ordem_parametro=row_number()) %>%
+  left_join(resumo_param,by=c("Modelo","Parametro")) %>%
+  left_join(complexidade_modelos,by="Modelo") %>%
+  left_join(resumo_rse_t4,by="Modelo") %>%
+  mutate(n_ajustes=coalesce(n_ajustes,0L),n_EP=coalesce(n_EP,0L),
+         n_estimativas=coalesce(n_estimativas,0L),n_RSE=coalesce(n_RSE,0L),
+         Natureza=case_when(
+           Modelo=="Logistico_Bicompartimental_L0" & Parametro=="L" ~ "Fixo em zero",
+           TRUE ~ coalesce(Natureza,"Sem ajuste admiss\u00edvel")),
+         Media=if_else(Natureza=="Fixo em zero",0,Media),
+         Status_teste=if_else(Natureza=="Fixo em zero","N\u00e3o se aplica: L fixado em zero",
+                              coalesce(Status_teste,"Sem ajuste admiss\u00edvel")),
+         Modelo_nome=unname(nomes_modelos[Modelo])) %>%
+  arrange(p_livres,Modelo_nome,ordem_parametro) %>%
+  transmute(Modelo=Modelo_nome,`p livres`=p_livres,"Par\u00e2metro"=Parametro,
+    "Interpreta\u00e7\u00e3o"=Interpretacao,Unidade,Natureza,`n ajustes`=n_ajustes,
+    "n estimativas v\u00e1lidas"=n_estimativas,
+    "M\u00e9dia"=Media,`IC95% inferior`=IC95_inf,`IC95% superior`=IC95_sup,
+    "EP da m\u00e9dia"=EP_media,`gl teste t`=gl_t,"Estat\u00edstica t"=t_media,
+    `p-value`=p_nominal,"Signific\u00e2ncia"=Significancia,`Status do teste`=Status_teste,
+    `DP entre sacos`=DP,Mediana,"M\u00ednimo"=Minimo,"M\u00e1ximo"=Maximo,
+    "EP local m\u00e9dio"=EP_local_medio,"n EP v\u00e1lidos"=n_EP,
+    "RSE m\u00e9dio (g)"=RSE_media,`DP RSE (g)`=RSE_DP,"n RSE v\u00e1lidos"=n_RSE)
+
+fmt_par <- function(x) ifelse(is.finite(x),sprintf("%.4g",x),"\u2014")
+fmt_p_t4 <- function(x) ifelse(is.finite(x),
+  ifelse(x<0.001,"<0.001",sprintf("%.4g",x)),"\u2014")
+tabela_parametros_exibicao <- tabela_parametros %>%
+  group_by(Modelo) %>%
+  mutate(rotulo_parametro=paste0(.data[["Par\u00e2metro"]]," (",Unidade,")",
+     case_when(Natureza %in% c("Fixo por MS inicial","Fixo em zero") ~ " [fixo]",
+               Natureza=="Derivado: f \u00d7 k1" ~ " [derivado]",
+               TRUE ~ "")),
+     intervalo=case_when(
+       !is.finite(.data[["M\u00e9dia"]]) ~ "\u2014",
+       Natureza %in% c("Fixo por MS inicial","Fixo em zero") ~ paste0(fmt_par(.data[["M\u00e9dia"]])," (fixo; sem IC)"),
+       is.finite(`IC95% inferior`)&is.finite(`IC95% superior`) ~
+         paste0(fmt_par(.data[["M\u00e9dia"]])," [",fmt_par(`IC95% inferior`),"; ",
+                fmt_par(`IC95% superior`),"]"),
+       TRUE ~ paste0(fmt_par(.data[["M\u00e9dia"]])," (IC indispon\u00edvel)")),
+     p_exibicao=case_when(
+       Natureza %in% c("Fixo por MS inicial","Fixo em zero") ~ "\u2014 (fixo)",
+       !is.finite(`p-value`) ~ "\u2014",
+       TRUE ~ paste(fmt_p_t4(`p-value`),.data[["Signific\u00e2ncia"]])),
+     "RSE (g; m\u00e9dia \u00b1 DP)"=if_else(row_number()==1L,
+           fmt(.data[["RSE m\u00e9dio (g)"]],`DP RSE (g)`,2),"")) %>%
+  ungroup() %>%
+  transmute(Modelo,"Par\u00e2metro"=rotulo_parametro,
+     "Estimativa m\u00e9dia [IC95%]"=intervalo,`p-value`=p_exibicao,"RSE (g; m\u00e9dia \u00b1 DP)"=.data[["RSE (g; m\u00e9dia \u00b1 DP)"]])
+```
+
+```{r tabela4}
+tabela_relatorio(tabela_parametros_exibicao,
+  align=c("l","l","l","r","r"),
+  caption="Tabela 4. Estimativas m\u00e9dias, IC95% aproximados e valores de p nominais (teste t bilateral para m\u00e9dia = 0, entre sacos com ajuste admiss\u00edvel). Modelos ordenados pelo n\u00famero de par\u00e2metros livres. RSE = erro-padr\u00e3o residual em g (m\u00e9dia \u00b1 DP), apresentado uma vez por modelo. A amplitude fixa por saco de Newton e L=0 da vers\u00e3o bicompartimental reduzida n\u00e3o recebem IC nem valor de p; k2 do Two-term exponential \u00e9 derivado. O n\u00famero de ajustes, estat\u00edstica t, graus de liberdade, valores de p completos e demais diagn\u00f3sticos est\u00e3o na aba de auditoria.")
+tabela_relatorio(mapa_parametros %>% mutate(Modelo=unname(nomes_modelos[Modelo])),
+  caption="Gloss\u00e1rio das equa\u00e7\u00f5es: interpreta\u00e7\u00e3o e unidade de cada par\u00e2metro.")
+```
+
+```{r diagnostico_residuos}
+tabela_residuos <- metricas_diagnostico %>% group_by(Modelo,Modelo_nome) %>%
+  summarise(n_sacos=n(),n_obs=sum(n),Vies_g=media(Vies),DP_vies_g=dp(Vies),
+            MAE_g=media(MAE),RMSE_g=media(RMSE),RSE_g=media(RSE),
+            Spearman_abs_e_pred=media(Spearman_abs_res_pred),
+            Lag1_medio=media(Lag1),n_Lag1=sum(is.finite(Lag1)),DW_medio=media(DW),
+            Shapiro_n=sum(is.finite(Shapiro_p)),Shapiro_W_DP=dp(Shapiro_W),
+            Shapiro_W=media(Shapiro_W),
+            Shapiro_p_ge_005_pct=100*media(as.numeric(Shapiro_p>=.05)),.groups="drop")
+ccc_lin <- function(x,y) {
+  if(length(x)==0L || length(x)!=length(y) || any(!is.finite(x)) || any(!is.finite(y))) return(NA_real_)
+  vx<-mean((x-mean(x))^2); vy<-mean((y-mean(y))^2)
+  den<-vx+vy+(mean(x)-mean(y))^2
+  if(den>0) 2*mean((x-mean(x))*(y-mean(y)))/den else NA_real_
+}
+calibracao <- function(x,y) {
+  if(length(x)<3 || sd(x)==0) return(c(Intercepto=NA_real_,Inclinacao=NA_real_))
+  setNames(as.numeric(coef(lm(y~x))),c("Intercepto","Inclinacao"))
+}
+tabela_obs_pred <- predicoes_observadas %>% group_by(Modelo,Modelo_nome) %>%
+  summarise(n_sacos=n_distinct(ID_SACO),n_obs=n(),Observado_medio=mean(Observado),
+    Predito_medio=mean(Predito),Vies=mean(Residuo),RMSE_agrupado=sqrt(mean(Residuo^2)),
+    MAE_agrupado=mean(abs(Residuo)),Pearson_r=cor_segura(Observado,Predito),
+    CCC=ccc_lin(Observado,Predito),
+    Intercepto_calibracao=unname(calibracao(Predito,Observado)[1]),
+    Inclinacao_calibracao=unname(calibracao(Predito,Observado)[2]),.groups="drop")
+tabela_residuos <- tabela_residuos %>%
+  left_join(tabela_obs_pred %>% select(Modelo,CCC),by="Modelo")
+tabela_relatorio(tabela_residuos %>% select(Modelo=Modelo_nome,n_sacos,n_obs,Vies_g,DP_vies_g,
+            MAE_g,RMSE_g,RSE_g,Spearman_abs_e_pred,Lag1_medio,DW_medio,
+            Shapiro_W,Shapiro_W_DP,Shapiro_p_ge_005_pct,CCC),digits=3,
+  caption=paste("Diagn\u00f3stico residual descritivo por saco e modelo \u2014",rotulo_amostra,
+    ". Lag1 = correla\u00e7\u00e3o entre res\u00edduos consecutivos; DW = Durbin\u2013Watson descritivo; CCC agrupado."))
+tabela_relatorio(tabela_obs_pred %>% select(Modelo=Modelo_nome,n_sacos,n_obs,
+    Observado_medio,Predito_medio,Vies,RMSE_agrupado,Pearson_r,CCC,
+    Intercepto_calibracao,Inclinacao_calibracao),digits=3,
+    caption=paste("Concord\u00e2ncia observado\u2013ajustado, agrupada ponto a ponto \u2014",rotulo_amostra,
+      ". Intercepto ideal = 0; inclina\u00e7\u00e3o ideal = 1; CCC ideal = 1."))
+```
+
+```{r grafico_curvas_gerais, fig.width=12, fig.height=8}
+paleta_12_modelos <- c(
+  "Gompertz"="#1B4F72", "Logistic"="#D35400", "Two-compartment logistic"="#117A65",
+  "Two-compartment logistic (L = 0)"="#0E879E",
+  "Midilli"="#8E44AD", "Page"="#2E86C1", "Modified Page"="#28B463",
+  "Two terms"="#C0392B", "Two-term exponential"="#D4AC0D",
+  "Henderson\u2013Pabis"="#5D6D7E", "Newton"="#AF7AC5", "Thompson"="#E67E22")
+
+obs_tempo <- dados_ajuste %>% filter(ID_SACO %in% unique(predicoes_observadas$ID_SACO)) %>% group_by(TEMPO) %>% summarise(Media = mean(PERDA_ACUMULADA), DP = sd(PERDA_ACUMULADA), .groups="drop")
+curvas_medias <- predicoes_observadas %>% group_by(Modelo, Modelo_nome, TEMPO) %>%
+  summarise(Predito_medio = mean(Predito, na.rm=TRUE), .groups="drop")
+
+ggplot() +
+  geom_errorbar(data=obs_tempo, aes(TEMPO, ymin=Media-DP, ymax=Media+DP), width=1.3, color="grey45", alpha=.55) +
+  geom_point(data=obs_tempo, aes(TEMPO, Media), size=2.3, color="black") +
+  geom_line(data=curvas_medias, aes(TEMPO, Predito_medio, color=Modelo_nome), linewidth=.9, alpha=.9) +
+  scale_color_manual(values=paleta_12_modelos) +
+  labs(title="Observed data and mean fitted curves across experimental conditions",
+       subtitle="Points = observed mean \u00b1 SD; lines = mean predictions from independent condition-level fits",
+       x="Drying time (h)", y="Cumulative mass loss (g)", color="Kinetic model") +
+  theme_bw(base_size=12) + theme(legend.position="bottom", legend.box="vertical",
+    panel.grid.minor=element_blank()) + guides(color=guide_legend(ncol=4))
+```
+
+```{r grafico_obs_pred, fig.width=12, fig.height=9}
+ggplot(predicoes_observadas, aes(x=Predito, y=Observado)) +
+  geom_abline(slope=1, intercept=0, linetype="dashed", color="black", linewidth=.8) +
+  geom_point(alpha=.35, size=1.5, color="#2874A6") +
+  geom_smooth(method="lm", se=FALSE, color="#C0392B", linewidth=.75) +
+  facet_wrap(~Modelo_nome, ncol=4, scales="fixed") +
+  coord_equal() +
+  labs(title="Observed versus predicted values for the 12 kinetic models",
+       subtitle="In-sample fitted values; dashed line = identity",
+       x="Predicted cumulative mass loss (g)", y="Observed cumulative mass loss (g)") +
+  theme_bw(base_size=11) + theme(strip.background=element_rect(fill="#2C3E50"),
+    strip.text=element_text(color="white", face="bold", size=9.5), panel.grid.minor=element_blank())
+```
+
+```{r grafico_residuos_preditos, fig.width=12, fig.height=9}
+ggplot(predicoes_observadas, aes(x=Predito, y=Residuo)) +
+  geom_hline(yintercept=0, linetype="dashed", color="black", linewidth=.7) +
+  geom_point(alpha=.35, size=1.4, color="#2874A6") +
+  geom_smooth(method="loess", se=FALSE, color="#C0392B", linewidth=.8, span=.75) +
+  facet_wrap(~Modelo_nome, ncol=4, scales="free") +
+  labs(title="Residuals versus fitted values",
+       subtitle="Random scatter around zero is desirable; curvature or funnel shapes indicate model inadequacy",
+       x="Predicted cumulative mass loss (g)", y="Residual (observed \u2212 predicted; g)") +
+  theme_bw(base_size=11) + theme(strip.background=element_rect(fill="#2C3E50"),
+    strip.text=element_text(color="white", face="bold", size=9.5), panel.grid.minor=element_blank())
+```
+
+```{r grafico_residuos_tempo, fig.width=12, fig.height=9}
+ggplot(predicoes_observadas, aes(x=TEMPO, y=Residuo)) +
+  geom_hline(yintercept=0, linetype="dashed", color="black", linewidth=.7) +
+  geom_point(alpha=.35, size=1.4, color="#2874A6") +
+  geom_smooth(method="loess", se=FALSE, color="#C0392B", linewidth=.8, span=.75) +
+  facet_wrap(~Modelo_nome, ncol=4, scales="free_y") +
+  labs(title="Residuals versus drying time",
+       subtitle="Temporal patterns suggest systematic lack of fit or unmodelled dependence",
+       x="Drying time (h)", y="Residual (observed \u2212 predicted; g)") +
+  theme_bw(base_size=11) + theme(strip.background=element_rect(fill="#2C3E50"),
+    strip.text=element_text(color="white", face="bold", size=9.5), panel.grid.minor=element_blank())
+```
+
+```{r grafico_distribuicao_residuos, fig.width=12, fig.height=8}
+ggplot(predicoes_observadas, aes(x=Residuo)) +
+  geom_histogram(aes(y=after_stat(density)), bins=25, fill="#5D6D7E", color="white", alpha=.85) +
+  geom_density(color="#C0392B", linewidth=.8, na.rm=TRUE) +
+  facet_wrap(~Modelo_nome, ncol=4, scales="free") +
+  labs(title="Residual distributions by model", x="Residual (g)", y="Density") +
+  theme_bw(base_size=11) + theme(strip.background=element_rect(fill="#2C3E50"),
+    strip.text=element_text(color="white", face="bold", size=9.5), panel.grid.minor=element_blank())
+```
+
+```{r diagnostico_parametros}
+diagnostico_fronteiras <- limites_detalhados %>% group_by(Modelo,Coordenada) %>%
+  summarise(N=n(),N_Fronteira=sum(Na_fronteira),Percentual_Fronteira=100*mean(Na_fronteira),
+    .groups="drop") %>% mutate(Modelo_nome=unname(nomes_modelos[Modelo]))
+diagnostico_a<-parametros_detalhados %>%
+  filter(Parametro %in% c("a","A_total"),Modelo!="Thompson") %>%
+  left_join(metricas_por_ajuste %>% select(ID_SACO,Modelo,Predito_80,M0),by=c("ID_SACO","Modelo")) %>%
+  left_join(limites_detalhados %>% filter(Coordenada=="A") %>%
+              select(ID_SACO,Modelo,Na_fronteira),by=c("ID_SACO","Modelo")) %>%
+  group_by(Modelo,Parametro,Natureza) %>%
+  summarise(N=n(),Media_a=media(Estimativa),DP_a=dp(Estimativa),
+    Min_a=min(Estimativa),Max_a=max(Estimativa),
+    N_Fronteira=if(all(is.na(Na_fronteira))) NA_integer_ else sum(Na_fronteira,na.rm=TRUE),
+    Percentual_Fronteira=100*media(as.numeric(Na_fronteira)),
+    N_teto_M0=sum(abs(Estimativa-M0)<=.01),.groups="drop")
+tabela_relatorio(diagnostico_a %>% mutate(Modelo=unname(nomes_modelos[Modelo])),
+  digits=3,caption="Diagn\u00f3stico das amplitudes. Para Newton, a amplitude \u00e9 fixa por saco e n\u00e3o h\u00e1 fronteira de estima\u00e7\u00e3o.")
+tabela_relatorio(diagnostico_fronteiras %>%
+  select(Modelo=Modelo_nome,Coordenada,N,N_Fronteira,Percentual_Fronteira),digits=2,
+  caption="Frequ\u00eancia de solu\u00e7\u00f5es pr\u00f3ximas das fronteiras num\u00e9ricas.")
+diagnostico_estabilidade<-metricas_por_ajuste %>% group_by(Modelo,Modelo_nome) %>%
+  summarise(n=n(),n_fronteira=sum(Tem_fronteira),n_jac_mal_cond=sum(!is.finite(Cond_J)|Cond_J>1e8),
+    n_taxas_parecidas=sum(Taxas_parecidas),n_EP_local=sum(Motivo_EP=="EP local calculado"),
+    n_pred80_acima_Mp=sum(Excesso_predito_Mp>1e-5),max_excesso_Mp=max(Excesso_predito_Mp),
+    max_pred80=max(Predito_80),.groups="drop")
+tabela_relatorio(diagnostico_estabilidade %>% select(-Modelo) %>% rename(Modelo=Modelo_nome),
+  digits=3,caption="Estabilidade e discrep\u00e2ncia em rela\u00e7\u00e3o \u00e0 estimativa externa de \u00e1gua inicial.")
+
+comparar_par <- function(m1,m2) {
+  x<-predicoes_todas %>% filter(Modelo==m1) %>%
+    select(ID_SACO,TEMPO,Predito1=Predito)
+  y<-predicoes_todas %>% filter(Modelo==m2) %>%
+    select(ID_SACO,TEMPO,Predito2=Predito)
+  z<-inner_join(x,y,by=c("ID_SACO","TEMPO"))
+  tibble(Modelo1=unname(nomes_modelos[m1]),Modelo2=unname(nomes_modelos[m2]),
+    n_sacos=n_distinct(z$ID_SACO),n_pares=nrow(z),
+    Diferenca_max_g=if(nrow(z)) max(abs(z$Predito1-z$Predito2)) else NA_real_,
+    RMSE_entre_curvas_g=if(nrow(z)) sqrt(mean((z$Predito1-z$Predito2)^2)) else NA_real_)
+}
+diagnostico_equivalencias<-bind_rows(
+  comparar_par("Page","Page_Modificado"),
+  comparar_par("Newton","Henderson_Pabis"),
+  comparar_par("Exp_Dois_Termos","Dois_Termos"),
+  comparar_par("Logistico_Bicompartimental","Logistico_Bicompartimental_L0"))
+if(is.finite(diagnostico_equivalencias$Diferenca_max_g[1]) &&
+   diagnostico_equivalencias$Diferenca_max_g[1]>1e-6)
+  stop("Falha de verifica\u00e7\u00e3o: Page e Modified Page n\u00e3o correspondem.")
+tabela_relatorio(diagnostico_equivalencias,digits=7,caption="Verifica\u00e7\u00e3o num\u00e9rica da identidade ou diferen\u00e7a entre as fam\u00edlias de equa\u00e7\u00f5es.")
+```
+
+```{r comparar_logisticos, results='asis'}
+id_livre <- "Logistico_Bicompartimental"
+id_L0 <- "Logistico_Bicompartimental_L0"
+ids_logisticos <- c(id_livre,id_L0)
+rotulos_logisticos <- unname(nomes_modelos[ids_logisticos])
+
+pred_log <- predicoes_todas %>% filter(Modelo %in% ids_logisticos)
+met_log <- metricas_por_ajuste %>% filter(Modelo %in% ids_logisticos,is.finite(AIC))
+sacos_log_pareados <- met_log %>% group_by(ID_SACO) %>%
+  summarise(n_modelos=n_distinct(Modelo),.groups="drop") %>%
+  filter(n_modelos==2L) %>% pull(ID_SACO)
+chaves_livre <- pred_log %>% filter(Modelo==id_livre,ID_SACO %in% sacos_log_pareados) %>%
+  select(ID_SACO,TEMPO,Observado)
+chaves_L0 <- pred_log %>% filter(Modelo==id_L0,ID_SACO %in% sacos_log_pareados) %>%
+  select(ID_SACO,TEMPO,Observado)
+stopifnot(nrow(anti_join(chaves_livre,chaves_L0,by=c("ID_SACO","TEMPO","Observado")))==0L,
+          nrow(anti_join(chaves_L0,chaves_livre,by=c("ID_SACO","TEMPO","Observado")))==0L)
+pred_log_pareado <- pred_log %>% filter(ID_SACO %in% sacos_log_pareados)
+met_log_pareado <- met_log %>% filter(ID_SACO %in% sacos_log_pareados)
+indicadores_log <- c("SSE","AIC","BIC","R2ajust","RMSE","MAE","RSE","Vies",
+                     "Shapiro_W","Lag1","DW","Spearman_abs_res_pred")
+livre_bag <- met_log_pareado %>% filter(Modelo==id_livre) %>%
+  select(ID_SACO,n,p_livres,all_of(indicadores_log),Shapiro_p,Tem_fronteira,Cond_J)
+L0_bag <- met_log_pareado %>% filter(Modelo==id_L0) %>%
+  select(ID_SACO,n,p_livres,all_of(indicadores_log),Shapiro_p,Tem_fronteira,Cond_J)
+comparacao_log_sacos <- inner_join(livre_bag,L0_bag,by="ID_SACO",suffix=c("_livre","_L0")) %>%
+  mutate(Tol_RSS_g2=1e-6*pmax(1,SSE_livre,SSE_L0),
+         Aninhamento_OK=SSE_livre<=SSE_L0+Tol_RSS_g2,
+         Preferencia_AIC=case_when(AIC_L0-AIC_livre< -1e-6 ~ "L = 0",
+                                   AIC_L0-AIC_livre> 1e-6 ~ "L livre",
+                                   TRUE ~ "Empate num\u00e9rico"),
+         Preferencia_BIC=case_when(BIC_L0-BIC_livre< -1e-6 ~ "L = 0",
+                                   BIC_L0-BIC_livre> 1e-6 ~ "L livre",
+                                   TRUE ~ "Empate num\u00e9rico"))
+for(v in indicadores_log) comparacao_log_sacos[[paste0("Delta_",v)]] <-
+  comparacao_log_sacos[[paste0(v,"_L0")]]-comparacao_log_sacos[[paste0(v,"_livre")]]
+stopifnot(all(comparacao_log_sacos$n_livre==comparacao_log_sacos$n_L0),
+          all(comparacao_log_sacos$p_livres_livre==5L),
+          all(comparacao_log_sacos$p_livres_L0==4L))
+if(any(!comparacao_log_sacos$Aninhamento_OK)) warning(
+  "H\u00e1 sacos cujo RSS livre excede o RSS restrito acima da toler\u00e2ncia; audite a otimiza\u00e7\u00e3o antes de concluir.")
+comparacao_log_metricas <- map_dfr(indicadores_log,function(v) {
+  x<-comparacao_log_sacos[[paste0(v,"_livre")]]
+  y<-comparacao_log_sacos[[paste0(v,"_L0")]]
+  ok<-is.finite(x)&is.finite(y)
+  tibble(Indicador=v,n_pares=sum(ok),Media_L_livre=media(x[ok]),DP_L_livre=dp(x[ok]),
+         Media_L0=media(y[ok]),DP_L0=dp(y[ok]),Delta_media=media(y[ok]-x[ok]),
+         Delta_DP=dp(y[ok]-x[ok]))
+})
+comparacao_log_preferencia <- tibble(
+  n_total_sacos=length(lista_reps),n_pares=nrow(comparacao_log_sacos),
+  AIC_favorece_L0=sum(comparacao_log_sacos$Preferencia_AIC=="L = 0"),
+  AIC_favorece_Llivre=sum(comparacao_log_sacos$Preferencia_AIC=="L livre"),
+  AIC_empates=sum(comparacao_log_sacos$Preferencia_AIC=="Empate num\u00e9rico"),
+  BIC_favorece_L0=sum(comparacao_log_sacos$Preferencia_BIC=="L = 0"),
+  BIC_favorece_Llivre=sum(comparacao_log_sacos$Preferencia_BIC=="L livre"),
+  BIC_empates=sum(comparacao_log_sacos$Preferencia_BIC=="Empate num\u00e9rico"),
+  Fronteira_livre=sum(comparacao_log_sacos$Tem_fronteira_livre),
+  Fronteira_L0=sum(comparacao_log_sacos$Tem_fronteira_L0),
+  L_livre_na_fronteira=sum(limites_detalhados$Modelo==id_livre &
+      limites_detalhados$ID_SACO %in% sacos_log_pareados &
+      limites_detalhados$Coordenada=="L" & limites_detalhados$Na_fronteira),
+  Falhas_aninhamento=sum(!comparacao_log_sacos$Aninhamento_OK))
+par_log <- parametros_detalhados %>% filter(Modelo %in% ids_logisticos,
+                                            ID_SACO %in% sacos_log_pareados)
+par_livre <- par_log %>% filter(Modelo==id_livre) %>%
+  select(ID_SACO,Parametro,Estimativa)
+par_L0 <- par_log %>% filter(Modelo==id_L0) %>%
+  select(ID_SACO,Parametro,Estimativa)
+comparacao_log_param_sacos <- inner_join(par_livre,par_L0,
+    by=c("ID_SACO","Parametro"),suffix=c("_livre","_L0")) %>%
+  mutate(Delta_L0_menos_livre=Estimativa_L0-Estimativa_livre)
+stopifnot(all(comparacao_log_param_sacos$Estimativa_L0[
+             comparacao_log_param_sacos$Parametro=="L"]==0),
+          nrow(comparacao_log_param_sacos)==5L*length(sacos_log_pareados))
+comparacao_log_param <- comparacao_log_param_sacos %>% group_by(Parametro) %>%
+  summarise(n_pares=sum(is.finite(Estimativa_livre)&is.finite(Estimativa_L0)),
+            Media_L_livre=media(Estimativa_livre),DP_L_livre=dp(Estimativa_livre),
+            Media_L0=media(Estimativa_L0),DP_L0=dp(Estimativa_L0),
+            Delta_media=media(Delta_L0_menos_livre),Delta_DP=dp(Delta_L0_menos_livre),
+            .groups="drop") %>%
+  mutate(Natureza_L0=if_else(Parametro=="L","Fixo em zero","Estimado"),
+         DP_L0=if_else(Parametro=="L",NA_real_,DP_L0)) %>%
+  arrange(match(Parametro,c("A_total","p","k1","k2","L")))
+comparacao_log_residuos <- met_log_pareado %>% group_by(Modelo,Modelo_nome) %>%
+  summarise(n_sacos=n(),Bias_media=media(Vies),MAE_media=media(MAE),
+            RMSE_media=media(RMSE),RSE_media=media(RSE),Lag1_media=media(Lag1),
+            DW_media=media(DW),Shapiro_W_DP=dp(Shapiro_W),Shapiro_W=media(Shapiro_W),
+            Shapiro_n=sum(is.finite(Shapiro_p)),
+            Shapiro_nao_rejeicao_pct=100*media(as.numeric(Shapiro_p>=.05)),
+            .groups="drop") %>%
+  left_join(pred_log_pareado %>% group_by(Modelo) %>%
+    summarise(CCC=ccc_lin(Observado,Predito),.groups="drop"),by="Modelo") %>%
+  arrange(match(Modelo,ids_logisticos))
+comparacao_log_tempo <- pred_log_pareado %>% group_by(Modelo,Modelo_nome,TEMPO) %>%
+  summarise(n_sacos=n_distinct(ID_SACO),Observado_media=media(Observado),
+            Observado_DP=dp(Observado),Predito_media=media(Predito),
+            Residuo_media=media(Residuo),Residuo_DP=dp(Residuo),.groups="drop")
+cat("Sacos pareados entre vers\u00f5es bicompartimentais:",length(sacos_log_pareados),
+    "de",length(lista_reps),".\n")
+tabela_relatorio(comparacao_log_preferencia,caption="Compara\u00e7\u00e3o pareada: contagens de prefer\u00eancia por AIC/BIC, fronteiras e alertas de aninhamento.")
+if(length(sacos_log_pareados)) {
+  print(tabela_relatorio(comparacao_log_metricas,digits=4,
+    caption="Compara\u00e7\u00e3o direta entre as duas vers\u00f5es bicompartimentais: m\u00e9dias, DP e diferen\u00e7as por saco (L=0 menos L livre)."))
+  cat("\n\n")
+  print(tabela_relatorio(comparacao_log_param,digits=5,
+    caption="Compara\u00e7\u00e3o dos par\u00e2metros naturais nos mesmos sacos. L=0 \u00e9 uma constante, sem DP de estima\u00e7\u00e3o, IC ou p-value."))
+  cat("\n\n")
+  print(tabela_relatorio(comparacao_log_residuos %>% select(-Modelo),digits=4,
+    caption="Diagn\u00f3sticos residuais e concord\u00e2ncia agrupada dos dois modelos nos mesmos sacos."))
+  cat("\n\n")
+} else cat("Sem pares de ajustes admiss\u00edveis com AIC finito.")
+```
+
+```{r grafico_logisticos_combinado, fig.width=10, fig.height=8.4, fig.align="center", out.width="100%"}
+if(length(sacos_log_pareados)) {
+  painel_a <- ggplot(comparacao_log_tempo,aes(x=TEMPO,y=Predito_media,color=Modelo_nome))+
+    geom_errorbar(data=comparacao_log_tempo %>% filter(Modelo==id_livre),
+                  inherit.aes=FALSE,mapping=aes(x=TEMPO,ymin=Observado_media-Observado_DP,
+                    ymax=Observado_media+Observado_DP),width=1.3,color="grey55",alpha=.6)+
+    geom_point(data=comparacao_log_tempo %>% filter(Modelo==id_livre),
+               aes(x=TEMPO,y=Observado_media),inherit.aes=FALSE,color="black",size=2)+
+    geom_line(aes(linetype=Modelo_nome),linewidth=1)+
+    scale_color_manual(values=paleta_12_modelos)+
+    labs(title="A. Observed and mean fitted drying curves",
+         x="Drying time (h)",y="Cumulative mass loss (g)",color="Model",linetype="Model")+
+    theme_bw(base_size=13)+theme(legend.position="bottom",
+      plot.title=element_text(face="bold",size=13),
+      plot.margin=margin(6,8,6,8))
+
+  painel_b <- ggplot(pred_log_pareado,aes(TEMPO,Residuo))+
+    geom_hline(yintercept=0,linetype="dashed",color="black")+
+    geom_point(alpha=.4,color="#2874A6")+
+    geom_line(data=comparacao_log_tempo,aes(TEMPO,Residuo_media,color=Modelo_nome),
+              inherit.aes=FALSE,linewidth=1)+
+    facet_wrap(~Modelo_nome,ncol=2,scales="fixed")+
+    scale_color_manual(values=paleta_12_modelos)+
+    labs(title="B. Residuals over drying time",
+         x="Drying time (h)",y="Residual (observed \u2212 fitted; g)",color="Model")+
+    theme_bw(base_size=13)+theme(legend.position="none",
+      plot.title=element_text(face="bold",size=13),
+      strip.text=element_text(size=11),
+      plot.margin=margin(6,8,6,8))
+
+  figura_logisticos <- gtable::gtable(
+    widths=grid::unit(1,"null"),
+    heights=grid::unit(c(1.05,1),"null"),
+    name="comparacao_logistica")
+  figura_logisticos <- gtable::gtable_add_grob(
+    figura_logisticos,
+    grobs=list(ggplot2::ggplotGrob(painel_a),ggplot2::ggplotGrob(painel_b)),
+    t=c(1L,2L),b=c(1L,2L),l=c(1L,1L),r=c(1L,1L),
+    clip="on",name=c("painel_a","painel_b"))
+  stopifnot(length(figura_logisticos$grobs)==2L,
+            !anyDuplicated(figura_logisticos$layout$name),
+            identical(as.integer(figura_logisticos$layout$t),c(1L,2L)))
+  grid::grid.newpage()
+  grid::grid.draw(figura_logisticos)
+
+} else {
+  cat("Figure not available: no paired admissible fits for the two logistic formulations.")
+}
+```
+
+```{r sensibilidade_Newton}
+sensibilidade_newton <- imap_dfr(lista_reps,function(d,id) {
+  amps<-c(MS_media=first(d$Mp),MS_mais_1DP=first(d$Mp_menor),MS_menos_1DP=first(d$Mp_maior))
+  imap_dfr(as.list(amps),function(mp,cenario) {
+    f<-if(cenario=="MS_media") ajustes_por_rep[[id]][["Newton"]] else
+      ajustar_um_modelo("Newton",d,Mp=mp)
+    if(!f$ok) return(tibble(ID_SACO=id,Cenario=cenario,M0=first(d$M0),Mp=mp,Convergiu=FALSE,k=NA_real_,
+       RMSE=NA_real_,AIC=NA_real_))
+    co<-coeficientes("Newton",f$theta,mp,f$M0)
+    e<-d$PERDA_ACUMULADA-pred_modelo("Newton",d$TEMPO,co)
+    n<-length(e); sse<-sum(e^2)
+    tibble(ID_SACO=id,Cenario=cenario,M0=first(d$M0),Mp=mp,Convergiu=TRUE,k=unname(co["k"]),
+           RMSE=sqrt(mean(e^2)),AIC=if(sse>0) n*(log(2*pi)+1+log(sse/n))+4 else NA_real_)
+  })
+})
+sens_sacos<-sensibilidade_newton %>% filter(Convergiu,is.finite(AIC)) %>% count(ID_SACO) %>%
+  filter(n==3) %>% pull(ID_SACO)
+resumo_sensibilidade<-sensibilidade_newton %>% filter(ID_SACO %in% sens_sacos) %>%
+  group_by(Cenario) %>%
+  summarise(n_sacos=n(),Mp_media=media(Mp),k_medio=media(k),k_DP=dp(k),
+            RMSE_medio=media(RMSE),AIC_medio=media(AIC),.groups="drop")
+if(nrow(resumo_sensibilidade)) tabela_relatorio(resumo_sensibilidade,digits=4,
+  caption="Sensibilidade de Newton usando sacos comuns aos tr\u00eas cen\u00e1rios de MS inicial.")
+if(!nrow(resumo_sensibilidade)) cat("Sem sacos com os tr\u00eas cen\u00e1rios v\u00e1lidos.")
+```
+
+```{r exportar_excel}
+arquivo_saida<-"Resultados_Modelos_Cineticos_Urochloa_v20_massa_individual.xlsx"
+if(isTRUE(params$exportar_excel)) {
+  wb<-createWorkbook()
+  header_style<-createStyle(fontColour="#FFFFFF",fgFill="#2C3E50",halign="CENTER",
+    valign="CENTER",textDecoration="bold",border="Bottom")
+  adicionar_aba<-function(nome,objeto) {
+    addWorksheet(wb,nome)
+    writeData(wb,nome,objeto,keepNA=TRUE)
+    if(ncol(objeto)>0) {
+      addStyle(wb,nome,header_style,rows=1,cols=seq_len(ncol(objeto)),gridExpand=TRUE)
+      setColWidths(wb,nome,cols=seq_len(ncol(objeto)),widths="auto")
+      freezePane(wb,nome,firstRow=TRUE)
+      if(nrow(objeto)>0) addFilter(wb,nome,rows=1,cols=seq_len(ncol(objeto)))
+    }
+  }
+  adicionar_aba("Table_3_Model_Fit",tabela_3)
+  adicionar_aba("Table_3_All_Admissible",tabela_3_todos)
+  adicionar_aba("Table_4_Parameters",tabela_parametros_exibicao)
+  adicionar_aba("Table_4_Audit",tabela_parametros)
+  adicionar_aba("Parameter_Glossary",mapa_parametros)
+  adicionar_aba("Parameters_By_Bag",parametros_detalhados)
+  adicionar_aba("Observed_Predicted",predicoes_todas)
+  adicionar_aba("Residual_Summary",tabela_residuos)
+  adicionar_aba("Obs_Pred_Metrics",tabela_obs_pred)
+  adicionar_aba("Convergence",resumo_convergencia)
+  adicionar_aba("Fit_Status_By_Bag",status_ajustes)
+  adicionar_aba("Parameter_Boundaries",diagnostico_fronteiras)
+  adicionar_aba("Internal_Bounds_By_Bag",limites_detalhados)
+  adicionar_aba("Amplitude_Audit",diagnostico_a)
+  adicionar_aba("Stability",diagnostico_estabilidade)
+  adicionar_aba("Equivalence_Check",diagnostico_equivalencias)
+  adicionar_aba("Logistic_L0_By_Bag",comparacao_log_sacos)
+  adicionar_aba("Logistic_L0_Fit",comparacao_log_metricas)
+  adicionar_aba("Logistic_L0_Preference",comparacao_log_preferencia)
+  adicionar_aba("Logistic_L0_Parameters",comparacao_log_param)
+  adicionar_aba("Logistic_L0_Param_By_Bag",comparacao_log_param_sacos)
+  adicionar_aba("Logistic_L0_Residuals",comparacao_log_residuos)
+  adicionar_aba("Logistic_L0_By_Time",comparacao_log_tempo)
+  adicionar_aba("Metrics_By_Bag",metricas_por_ajuste)
+  adicionar_aba("Matched_Bags",tibble(ID_SACO=sacos_comuns))
+  adicionar_aba("Initial_DM_Raw",ms_inicial)
+  adicionar_aba("Initial_DM_By_Group",ms_grupos)
+  adicionar_aba("Initial_DM_Amplitude",ms_sacos)
+  adicionar_aba("Initial_Mass_By_Bag",massa_inicial_sacos)
+  adicionar_aba("Bag_Audit",resumo_condicoes)
+  adicionar_aba("Newton_Sensitivity",sensibilidade_newton)
+  adicionar_aba("Newton_Sensitivity_Summary",resumo_sensibilidade)
+  adicionar_aba("Raw_Data",dados)
+  saveWorkbook(wb,arquivo_saida,overwrite=TRUE)
+  cat("Arquivo Excel salvo em:",normalizePath(arquivo_saida,winslash="/",mustWork=FALSE))
+}
+```
+
+```{r versoes}
+tabela_relatorio(tibble(Pacote=pacotes,Versao=vapply(pacotes,function(x)as.character(packageVersion(x)),character(1))),
+  caption="Vers\u00f5es dos pacotes empregados.")
+cat(R.version.string)
+```
